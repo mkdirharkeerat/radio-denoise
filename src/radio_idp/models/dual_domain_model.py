@@ -60,23 +60,24 @@ class SpectroSpatialCNNBlock(nnx.Module):
 
 
 class SpectroSpatialCNN(nnx.Module):
-    """3-Block 2D CNN extracting macroscopic physical parameters theta and multipath taps h."""
+    """4-Block Deep 2D CNN extracting macroscopic physical parameters theta and multipath taps h."""
 
     def __init__(
         self,
         in_channels: int = 2,
         num_taps: int = 3,
-        hidden_dim: int = 256,
+        hidden_dim: int = 512,
         *,
         rngs: nnx.Rngs,
     ):
         self.num_taps = num_taps
-        self.b1 = SpectroSpatialCNNBlock(in_channels, 32, rngs=rngs)
-        self.b2 = SpectroSpatialCNNBlock(32, 64, rngs=rngs)
-        self.b3 = SpectroSpatialCNNBlock(64, 128, rngs=rngs)
+        self.b1 = SpectroSpatialCNNBlock(in_channels, 64, rngs=rngs)
+        self.b2 = SpectroSpatialCNNBlock(64, 128, rngs=rngs)
+        self.b3 = SpectroSpatialCNNBlock(128, 256, rngs=rngs)
+        self.b4 = SpectroSpatialCNNBlock(256, 512, rngs=rngs)
 
-        # Dense projection: flattened spatial dimension -> hidden_dim
-        self.fc_shared = nnx.Linear(8 * 4 * 128, hidden_dim, rngs=rngs)
+        # Dense projection: flattened spatial dimension (4 * 2 * 512 = 4096) -> hidden_dim
+        self.fc_shared = nnx.Linear(4 * 2 * 512, hidden_dim, rngs=rngs)
         self.norm_shared = nnx.LayerNorm(hidden_dim, rngs=rngs)
 
         # Head 1: 11 Physical Parameters + 1 Noise Variance sigma^2
@@ -88,7 +89,7 @@ class SpectroSpatialCNN(nnx.Module):
     def __call__(self, stft_in: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         # stft_in shape: (B, 64, 33, 2) -> slice to 32 time bins: (B, 64, 32, 2)
         x = stft_in[:, :, :32, :]
-        h = self.b3(self.b2(self.b1(x)))  # (B, 8, 4, 128)
+        h = self.b4(self.b3(self.b2(self.b1(x))))  # (B, 4, 2, 512)
         b_size = h.shape[0]
         h_flat = jnp.reshape(h, (b_size, -1))
         h_feat = nnx.gelu(self.norm_shared(self.fc_shared(h_flat)))
@@ -215,9 +216,9 @@ class DualDomainRadioIDP(nnx.Module):
     def __init__(
         self,
         num_taps: int = 3,
-        cnn_hidden_dim: int = 256,
-        wavenet_channels: int = 64,
-        wavenet_dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32),
+        cnn_hidden_dim: int = 512,
+        wavenet_channels: int = 128,
+        wavenet_dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128),
         *,
         rngs: nnx.Rngs,
     ):
