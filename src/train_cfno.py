@@ -16,11 +16,11 @@ def main() -> None:
     seed = 42
 
     # 1. Instantiate High-Capacity Complex Fourier Neural Operator (C-FNO) + Continuous Flow Engine
-    # Scaled to utilize ~5.5 - 6.5 GB out of 8 GB RTX 4060 GPU VRAM:
-    # d_model=256, modes=128, num_cfno_layers=6, vector_field_hidden=256
+    # Tuned to maximize 8 GB RTX 4060 GPU VRAM without allocator OOM:
+    # d_model=256, modes=64, num_cfno_layers=6, vector_field_hidden=256 (27.3M parameters)
     model = CFNONeuralODEFlowEngine(
         d_model=256,
-        modes=128,
+        modes=64,
         num_cfno_layers=6,
         vector_field_hidden=256,
         rngs=nnx.Rngs(seed),
