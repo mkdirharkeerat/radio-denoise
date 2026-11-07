@@ -15,19 +15,19 @@ from radio_idp.models import DualDomainRadioIDP
 def main() -> None:
     seed = 42
 
-    # 1. Instantiate Scaled DualDomain Model (Deep STFT CNN + 1D WaveNet)
+    # 1. Instantiate High-Capacity DualDomain Model (1024-d CNN + 256-ch WaveNet)
     model = DualDomainRadioIDP(
         num_taps=3,
-        cnn_hidden_dim=512,
-        wavenet_channels=128,
-        wavenet_dilations=(1, 2, 4, 8, 16, 32, 64, 128),
+        cnn_hidden_dim=1024,
+        wavenet_channels=256,
+        wavenet_dilations=(1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
         rngs=nnx.Rngs(seed),
     )
 
-    # 2. Configure training parameters with scaled batch size and higher VRAM allocation
+    # 2. Configure training with batch size 64 targeting ~5.5 to 6.5 GB VRAM utilization
     train_config = radio_idp.DualDomainTrainConfig(
         num_steps=50_000,
-        batch_size=32,
+        batch_size=64,
         sample_len=1024,
         learning_rate=1e-3,
         weight_decay=1e-4,

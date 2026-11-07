@@ -216,9 +216,9 @@ class DualDomainRadioIDP(nnx.Module):
     def __init__(
         self,
         num_taps: int = 3,
-        cnn_hidden_dim: int = 512,
-        wavenet_channels: int = 128,
-        wavenet_dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128),
+        cnn_hidden_dim: int = 1024,
+        wavenet_channels: int = 256,
+        wavenet_dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
         *,
         rngs: nnx.Rngs,
     ):
