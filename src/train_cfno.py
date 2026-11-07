@@ -29,7 +29,7 @@ def main() -> None:
     # 2. Configure training parameters with new Aim experiment
     train_config = radio_idp.CFNOTrainConfig(
         num_steps=50_000,
-        batch_size=48,
+        batch_size=32,
         sample_len=1024,
         learning_rate=1e-3,
         weight_decay=1e-4,

@@ -119,6 +119,11 @@ def evaluate_cfno(
         evm_db_val = float(compute_evm_db(jnp.array(tx_all), jnp.array(rx_flow_all)))
         sinr_db_val = float(compute_sinr_db(evm_db_val))
 
+        # Raw baseline EVM to compute restoration gain metrics
+        raw_evm_db = float(compute_evm_db(jnp.array(tx_all), jnp.array(rx_full)))
+        gain_evm_db = raw_evm_db - evm_db_val
+        gain_evm_pct = float((1.0 - 10.0 ** (evm_db_val / 10.0) / max(10.0 ** (raw_evm_db / 10.0), 1e-12)) * 100.0)
+
         cfo_err = np.zeros(len(rx_flow_all), dtype=np.float32)
         phase_metrics = compute_phase_drift_and_variance(tx_all, rx_flow_all, cfo_err)
         thd_metrics = compute_thd_compression(tx_all, rx_flow_all)
@@ -126,6 +131,9 @@ def evaluate_cfno(
         metrics["evm/linear"] = evm_lin
         metrics["evm/percent"] = evm_pct
         metrics["evm/db"] = evm_db_val
+        metrics["evm/raw_baseline_db"] = raw_evm_db
+        metrics["gain/evm_improvement_db"] = gain_evm_db
+        metrics["gain/evm_power_reduction_pct"] = gain_evm_pct
         metrics["sinr/db"] = sinr_db_val
         metrics.update(phase_metrics)
         metrics.update(thd_metrics)
@@ -292,7 +300,7 @@ def train_cfno(
             _, new_state = nnx.split((m, opt))
             return (new_state, k_idx_new), loss
 
-        keys = jax.random.split(key_chunk, 50)
+        keys = jax.random.split(key_chunk, 10)
         (final_state, final_k_idx), losses = jax.lax.scan(
             step_fn, (state_in, key_idx_in), keys
         )
@@ -301,7 +309,8 @@ def train_cfno(
     val_data = load_validation_bursts(config.val_file, max_bursts=config.val_bursts)
 
     best_evm_db = float("inf")
-    pbar = tqdm(range(0, config.num_steps, 50), desc="C-FNO Neural ODE Training (Chunks)")
+    chunk_size = 10
+    pbar = tqdm(range(0, config.num_steps, chunk_size), desc="C-FNO Neural ODE Training (Chunks)")
 
     key = jax.random.key(config.seed)
     key_idx = jax.random.key(config.seed + 1)
@@ -309,7 +318,7 @@ def train_cfno(
     for step_start in pbar:
         key, subkey = jax.random.split(key)
         state, key_idx, avg_loss = train_chunk(state, subkey, key_idx)
-        current_step = step_start + 50
+        current_step = step_start + chunk_size
         current_lr = float(schedule(current_step))
         loss_val = float(avg_loss)
 
