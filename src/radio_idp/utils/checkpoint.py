@@ -3,8 +3,8 @@
 from pathlib import Path
 from typing import Any
 
-import flax.nnx as nnx
 import orbax.checkpoint as ocp
+from flax import nnx
 
 
 class ModelCheckpointManager:

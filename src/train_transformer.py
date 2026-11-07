@@ -2,10 +2,12 @@
 
 import os
 
-# Limit JAX VRAM preallocation to 85% to reserve headroom for system/display on RTX 4060
-os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.85"
+# Disable JAX VRAM preallocation so real on-demand memory usage can be observed
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+os.environ["TF_FORCE_GPU_ALLOW_GROWTH"] = "true"
 
-import flax.nnx as nnx
+from flax import nnx
+
 import radio_idp
 from radio_idp.models import TransformerStage1Estimator
 
@@ -50,7 +52,7 @@ def main() -> None:
     print("\nTraining completed successfully!")
     print(f"Best Validation NRMSE: {train_results['best_nrmse']:.4f}")
     print(f"Checkpoints saved in: {train_config.checkpoint_dir}")
-    print(f"TensorBoard logs saved in: {train_results['run_dir']}")
+    print(f"Aim logs saved in: {train_results['run_dir']}")
 
     # 3. Run full Tier-2 benchmark using trained Stage 1 model
     print("\n" + "=" * 60)
@@ -81,9 +83,7 @@ def main() -> None:
             f"Latency: {data['mean_latency_us']:.1f} µs/burst"
         )
 
-    print(
-        f"\nBenchmark waterfall curves and summary JSON saved to: {benchmark_config.output_dir}/"
-    )
+    print(f"\nBenchmark waterfall curves and summary JSON saved to: {benchmark_config.output_dir}/")
 
 
 if __name__ == "__main__":

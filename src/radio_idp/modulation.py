@@ -1,4 +1,3 @@
-from functools import partial
 import jax
 import jax.numpy as jnp
 
@@ -42,9 +41,7 @@ def get_apsk_constellation(num_bits: int = 4, gamma: float = 2.75) -> jax.Array:
     elif num_bits == 6:
         r1 = jnp.exp(1j * (jnp.pi / 4.0 + jnp.arange(4) * (jnp.pi / 2.0)))
         r2 = gamma * jnp.exp(1j * (jnp.pi / 12.0 + jnp.arange(12) * (jnp.pi / 6.0)))
-        r3 = (gamma * 1.7) * jnp.exp(
-            1j * (jnp.pi / 20.0 + jnp.arange(20) * (jnp.pi / 10.0))
-        )
+        r3 = (gamma * 1.7) * jnp.exp(1j * (jnp.pi / 20.0 + jnp.arange(20) * (jnp.pi / 10.0)))
         r4 = (gamma * 2.4) * jnp.exp(1j * (jnp.arange(28) * (2.0 * jnp.pi / 28.0)))
         pts = jnp.concatenate([r1, r2, r3, r4])
     else:

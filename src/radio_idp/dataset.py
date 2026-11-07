@@ -7,14 +7,15 @@ This module provides:
 4. NetCDF validation dataset reader for benchmark evaluation.
 """
 
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.stats import qmc
 import xarray as xr
+from scipy.stats import qmc
 
 import radio_idp
 
@@ -130,9 +131,7 @@ def unpack_theta(
     phase_imb_rad = theta[4] * (jnp.pi / 180.0)
     dc_i = theta[7]
     dc_q = theta[8]
-    taps = radio_idp.get_multipath_taps(
-        key_taps, num_taps=3, decay=theta[9], k_factor=theta[10]
-    )
+    taps = radio_idp.get_multipath_taps(key_taps, num_taps=3, decay=theta[9], k_factor=theta[10])
     return {
         "snr_db": theta[0],
         "cfo_norm": theta[1],
@@ -194,6 +193,8 @@ def invert_burst(
     rx_full: jax.Array,
     theta: jax.Array,
     taps: jax.Array,
+    track_carrier: bool = False,
+    constellation: jax.Array | None = None,
 ) -> jax.Array:
     """Invert deterministic impairments from rx_full using given theta.
 
@@ -201,6 +202,8 @@ def invert_burst(
         rx_full: Received burst symbols of shape (L,).
         theta: Physical parameters of shape (11,).
         taps: Multipath channel taps.
+        track_carrier: Whether to apply post-inversion DD-PLL carrier tracking.
+        constellation: Optional constellation for decision-directed carrier tracking.
 
     Returns:
         Cleaned symbols of shape (L,) ready for Stage 2 flow denoiser.
@@ -219,7 +222,37 @@ def invert_burst(
         dc_q=dc_q,
         amp_imb=amp_imb,
         phase_imb_rad=phase_imb_rad,
+        track_carrier=track_carrier,
+        constellation=constellation,
     )
+
+
+def compute_validation_taps(
+    burst_indices: jax.Array | np.ndarray,
+    theta_batch: jax.Array,
+    seed: int = 19956,
+    num_taps: int = 3,
+) -> jax.Array:
+    """Reconstruct ground-truth complex multipath channel taps for validation bursts.
+
+    Matches the exact PRNG key sequence utilized in generate_val_dataset.py.
+    """
+    burst_indices = jnp.asarray(burst_indices)
+    master_key = jax.random.key(seed)
+    _key_train, key_val = jax.random.split(master_key, 2)
+    # Total combinations in standard validation dataset
+    n_total = 65536
+    burst_keys = jax.random.split(key_val, n_total)
+    batch_keys = burst_keys[burst_indices]
+
+    def single_tap(key_b, th):
+        key_det, _ = jax.random.split(key_b, 2)
+        _, key_taps = jax.random.split(key_det, 2)
+        return radio_idp.get_multipath_taps(
+            key_taps, num_taps=num_taps, decay=th[9], k_factor=th[10]
+        )
+
+    return jax.vmap(single_tap)(batch_keys, theta_batch)
 
 
 # --- Step 3: Vectorized Training Batch Generator ---
@@ -239,7 +272,7 @@ def generate_training_batch(
     theta = sample_parameters_sobol(key_sobol, sobol_table, indices)
     theta_jittered = perturb_parameters(key_jitter, theta, sigma=jitter_sigma)
     batch_keys = jax.random.split(key_bursts, batch_size)
-    tx, rx_det, rx_full, labels, taps = jax.vmap(
+    tx, _rx_det, rx_full, labels, taps = jax.vmap(
         generate_single_burst, in_axes=(0, 0, None, None)
     )(batch_keys, theta, constellation, sample_len)
     rx_cleaned = jax.vmap(invert_burst, in_axes=(0, 0, 0))(rx_full, theta_jittered, taps)
@@ -275,11 +308,9 @@ class StreamingBurstGenerator:
         self.sample_len = sample_len
         self.jitter_sigma = jitter_sigma
         self.sobol_points = sobol_points
-        m_power = int(round(np.log2(sobol_points)))
+        m_power = round(np.log2(sobol_points))
         self.sobol_table = init_sobol_table(m_power=m_power, seed=seed)
-        self._generate_fn = jax.jit(
-            generate_training_batch, static_argnames=("sample_len",)
-        )
+        self._generate_fn = jax.jit(generate_training_batch, static_argnames=("sample_len",))
 
     def __iter__(self) -> Iterator[TrainingBatch]:
         return self

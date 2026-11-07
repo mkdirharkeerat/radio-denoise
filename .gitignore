@@ -18,3 +18,7 @@ radioml2018*
 # Data files
 data/
 checkpoints/
+
+# Aim ML
+.aim/
+*/.aim/

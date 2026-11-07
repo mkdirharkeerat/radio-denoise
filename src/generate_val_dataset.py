@@ -2,9 +2,10 @@
 
 import gc
 from pathlib import Path
-import numpy as np
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 import xarray as xr
 from scipy.stats import qmc
 from tqdm import tqdm
@@ -51,9 +52,7 @@ def generate_deterministic_burst(
     phase_imb_rad = theta[4] * (jnp.pi / 180.0)
     dc_i = theta[7]
     dc_q = theta[8]
-    taps = radio_idp.get_multipath_taps(
-        key_taps, num_taps=3, decay=theta[9], k_factor=theta[10]
-    )
+    taps = radio_idp.get_multipath_taps(key_taps, num_taps=3, decay=theta[9], k_factor=theta[10])
     rx_det = radio_idp.deterministic_pipeline(
         tx,
         amp_imb=amp_imb,
@@ -88,9 +87,7 @@ def generate_single_burst(
     sample_len: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     key_det, key_noise = jax.random.split(key, 2)
-    tx, rx_det, labels = generate_deterministic_burst(
-        key_det, theta, constellation, sample_len
-    )
+    tx, rx_det, labels = generate_deterministic_burst(key_det, theta, constellation, sample_len)
     rx_full = apply_stochastic_noise(rx_det, key_noise, theta)
     return tx, rx_det, rx_full, labels
 
@@ -102,12 +99,10 @@ def main() -> None:
     n_combinations = 2**16
     sampler = qmc.Sobol(d=len(param_names), scramble=True, rng=19956)
     unit_samples = sampler.random_base2(m=16)
-    theta_matrix = np.array(
-        qmc.scale(unit_samples, lower_bounds, upper_bounds), dtype=np.float32
-    )
+    theta_matrix = np.array(qmc.scale(unit_samples, lower_bounds, upper_bounds), dtype=np.float32)
 
     master_key = jax.random.key(19956)
-    key_train, key_val = jax.random.split(master_key, 2)
+    _key_train, key_val = jax.random.split(master_key, 2)
     burst_keys = jax.random.split(key_val, n_combinations)
 
     sample_length = 1024
@@ -124,9 +119,7 @@ def main() -> None:
     }
 
     for mod_name, const in tqdm(constellations.items(), desc="Generating validation sets"):
-        tx, rx_det, rx_full, labels = generate_burst(
-            burst_keys, theta_matrix, const, sample_length
-        )
+        tx, rx_det, rx_full, labels = generate_burst(burst_keys, theta_matrix, const, sample_length)
         ds = xr.Dataset(
             data_vars={
                 "tx": (["burst", "symbol"], np.array(tx)),

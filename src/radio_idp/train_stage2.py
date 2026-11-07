@@ -1,14 +1,13 @@
 """Stage 2 training engine: Stochastic Flow Matching Denoiser."""
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from flax import nnx
 from tqdm import tqdm
 
 import radio_idp
@@ -38,6 +37,7 @@ class Stage2TrainConfig:
     val_file: str = "data/validation/val_sobol_qpsk_32k.nc"
     checkpoint_dir: str = "checkpoints/stage2"
     log_dir: str = "runs"
+    aim_repo: str = "."
     experiment_name: str = "stage2_flow_denoiser"
     seed: int = 42
     jitter_sigma: float = 0.05
@@ -133,17 +133,22 @@ def evaluate_stage2(
     params_all = val_data["params"]
     num_samples = len(tx_all)
 
-    taps_default = jnp.array([1.0], dtype=jnp.complex64)
     all_evm_db = []
+    constellation = jnp.array(val_data["constellation"]) if "constellation" in val_data else None
 
     for i in range(0, num_samples, batch_size):
         batch_tx = jnp.array(tx_all[i : i + batch_size])
         batch_rx = jnp.array(rx_full_all[i : i + batch_size])
         batch_params = jnp.array(params_all[i : i + batch_size])
+        batch_indices = np.arange(i, i + len(batch_rx))
+        batch_taps = radio_idp.compute_validation_taps(batch_indices, batch_params)
 
-        # Apply deterministic inversion with true theta as baseline
-        rx_cleaned = jax.vmap(invert_burst, in_axes=(0, 0, None))(
-            batch_rx, batch_params, taps_default
+        # Apply deterministic inversion with true theta and channel taps
+        rx_cleaned = jax.vmap(invert_burst, in_axes=(0, 0, 0))(
+            batch_rx, batch_params, batch_taps
+        )
+        rx_cleaned = jax.vmap(radio_idp.dd_pll_carrier_tracking, in_axes=(0, None))(
+            rx_cleaned, constellation
         )
 
         cond = complex_to_real_channels(rx_cleaned)
@@ -179,6 +184,7 @@ def train_stage2(
     logger = ExperimentLogger(
         log_dir=config.log_dir,
         experiment_name=config.experiment_name,
+        aim_repo=config.aim_repo,
     )
     checkpoint_mgr = ModelCheckpointManager(
         directory=config.checkpoint_dir,
@@ -232,9 +238,7 @@ def train_stage2(
             pbar.set_postfix({"flow_loss": f"{loss_val:.5f}"})
 
         if step % config.val_interval == 0 or step == config.num_steps:
-            val_metrics = evaluate_stage2(
-                model, val_data, num_ode_steps=config.val_ode_steps
-            )
+            val_metrics = evaluate_stage2(model, val_data, num_ode_steps=config.val_ode_steps)
             logger.log_metrics(step, val_metrics, prefix="val")
             val_evm = val_metrics.get("evm_db", float("inf"))
 
@@ -247,10 +251,12 @@ def train_stage2(
                     extra_metadata={"val_evm_db": best_evm_db},
                 )
 
-            pbar.set_postfix({
-                "flow_loss": f"{loss_val:.5f}",
-                "val_evm_db": f"{val_evm:.2f}dB",
-            })
+            pbar.set_postfix(
+                {
+                    "flow_loss": f"{loss_val:.5f}",
+                    "val_evm_db": f"{val_evm:.2f}dB",
+                }
+            )
 
     checkpoint_mgr.wait_until_finished()
     logger.close()

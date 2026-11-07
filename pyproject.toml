@@ -6,8 +6,9 @@ readme = "README.md"
 authors = [
     { name = "XotEmBotZ", email = "xotembotzop@gmail.com" }
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
+    "aim>=3.29.1",
     "cupy-cuda13x[ctk]>=14.2.0",
     "dask>=2026.8.0",
     "flax>=0.12.10",
@@ -20,9 +21,8 @@ dependencies = [
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.7",
     "pandas>=3.0.6",
+    "plotly>=7.1.0",
     "scipy>=1.18.1",
-    "tensorboard>=2.21.0",
-    "tensorboardx>=2.6.5",
     "tqdm>=4.70.1",
 ]
 
@@ -35,3 +35,31 @@ build-backend = "uv_build"
 
 [tool.uv.sources]
 gdm-xarray-jax = { git = "https://github.com/google-deepmind/xarray_jax" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+exclude = [
+    ".venv",
+    ".git",
+    "notebooks",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "PLR0402",
+    "B",
+    "RUF",
+]
+ignore = [
+    "E501",
+    "B008",
+    "RUF001",
+    "RUF002",
+    "RUF003",
+]

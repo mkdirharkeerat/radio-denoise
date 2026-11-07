@@ -9,7 +9,7 @@ This repository follows a **Report-Persisted, Code-Tagged** workflow. We do **no
 | Path | Contents | In Git? |
 | :--- | :--- | :--- |
 | `src/` | **Only** current active model code (freely refactor/overwrite). | Yes |
-| `runs/<run_id>/` | Training curves (`metrics.jsonl`, event files). | Yes |
+| `runs/<run_id>/` | Training curves (`metrics.jsonl`, Aim runs). | Yes |
 | `reports/<model_name>/` | Final PDF report, `benchmark_summary.json`, core plots. | Yes |
 | `checkpoints/` | Model weights / state tensors. | **No** (`.gitignore`) |
 | `data/` | Datasets. | **No** (`.gitignore`) |
