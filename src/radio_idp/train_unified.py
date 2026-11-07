@@ -155,64 +155,102 @@ def evaluate_unified(
     rx_flow_all = np.concatenate(all_flow_denoised, axis=0)
 
     # 1. Parameter Estimation Metrics
-    metrics = compute_param_metrics_dict(theta_true, pred_theta_all)
+    metrics = compute_param_metrics_dict(
+        theta_true=theta_true,
+        theta_pred=pred_theta_all,
+        param_names=PARAM_NAMES,
+        lower_bounds=LOWER_BOUNDS,
+        upper_bounds=UPPER_BOUNDS,
+    )
+
+    diff_norm = (pred_theta_all - theta_true) / np.maximum(
+        np.array(UPPER_BOUNDS) - np.array(LOWER_BOUNDS), 1e-12
+    )
+    burst_nrmse = np.sqrt(np.mean(diff_norm**2, axis=-1))
 
     # 2. Signal Restoration Metrics (Evaluated on Final Flow-Denoised Symbols)
+    burst_evm_db_list = []
+    burst_ber_list = []
+    num_bits = 2
+    if constellation is not None:
+        num_const = len(constellation)
+        num_bits = max(1, round(np.log2(num_const)))
+
     if tx_all is not None:
-        evm_lin = compute_evm(tx_all, rx_flow_all)
-        evm_pct = compute_evm_percent(tx_all, rx_flow_all)
-        evm_db_val = compute_evm_db(tx_all, rx_flow_all)
-        sinr_db_val = compute_sinr_db(tx_all, rx_flow_all)
-        drift_var, slope_rad = compute_phase_drift_and_variance(tx_all, rx_flow_all)
+        evm_lin = float(compute_evm(jnp.array(tx_all), jnp.array(rx_flow_all)))
+        evm_pct = float(compute_evm_percent(jnp.array(tx_all), jnp.array(rx_flow_all)))
+        evm_db_val = float(compute_evm_db(jnp.array(tx_all), jnp.array(rx_flow_all)))
+        sinr_db_val = float(compute_sinr_db(evm_db_val))
+
+        cfo_err = pred_theta_all[:, 1] - theta_true[:, 1]
+        phase_metrics = compute_phase_drift_and_variance(tx_all, rx_flow_all, cfo_err)
         thd_metrics = compute_thd_compression(tx_all, rx_flow_all)
 
         # DSP-stage EVM for comparison
-        evm_dsp_db = compute_evm_db(tx_all, rx_cleaned_all)
+        evm_dsp_db = float(compute_evm_db(jnp.array(tx_all), jnp.array(rx_cleaned_all)))
 
-        metrics.update(
-            {
-                "evm/linear": float(evm_lin),
-                "evm/percent": float(evm_pct),
-                "evm/db": float(evm_db_val),
-                "evm_dsp/db": float(evm_dsp_db),
-                "sinr/db": float(sinr_db_val),
-                "phase/sample_to_sample_variance": float(drift_var),
-                "phase/accumulated_burst_slope_rad": float(slope_rad),
-                **{f"thd/{k}": float(v) for k, v in thd_metrics.items()},
-            }
+        metrics["evm/linear"] = evm_lin
+        metrics["evm/percent"] = evm_pct
+        metrics["evm/db"] = evm_db_val
+        metrics["evm_dsp/db"] = evm_dsp_db
+        metrics["sinr/db"] = sinr_db_val
+        metrics.update(phase_metrics)
+        metrics.update(thd_metrics)
+
+        burst_evm_db_arr = np.array(
+            jax.vmap(compute_evm_db)(jnp.array(tx_all), jnp.array(rx_flow_all))
         )
+        burst_evm_db_list = burst_evm_db_arr.tolist()
+    else:
+        burst_evm_db_list = [0.0] * len(pred_theta_all)
 
     # 3. Demodulation Metrics
     if labels_all is not None and constellation is not None:
-        ser_val = compute_ser(tx_all, rx_flow_all, constellation)
-        ber_val = compute_ber(labels_all, rx_flow_all, constellation)
-        bler_val = compute_bler(labels_all, rx_flow_all, constellation)
-        gmi_val = compute_gmi(labels_all, rx_flow_all, constellation)
+        pred_labels = np.array(
+            jax.vmap(demap_symbols, in_axes=(0, None))(jnp.array(rx_flow_all), constellation)
+        )
+        ser_val = float(compute_ser(jnp.array(labels_all), jnp.array(pred_labels)))
+        ber_val = float(compute_ber(jnp.array(labels_all), jnp.array(pred_labels), num_bits=num_bits))
+        bler_val = compute_bler(labels_all, pred_labels)
+        gmi_val = compute_gmi(ber_val, num_bits=num_bits)
         slicing_dict = compute_slicing_distances(rx_flow_all, constellation)
 
-        metrics.update(
-            {
-                "ser/overall": float(ser_val),
-                "ber/overall": float(ber_val),
-                "bler/overall": float(bler_val),
-                "gmi/bits_per_symbol": float(gmi_val),
-                **{f"slicing/{k}": float(v) for k, v in slicing_dict.items()},
-            }
+        metrics["ser/overall"] = ser_val
+        metrics["ber/overall"] = ber_val
+        metrics["bler/overall"] = bler_val
+        metrics["gmi/bits_per_symbol"] = gmi_val
+        metrics.update(slicing_dict)
+
+        burst_ber_arr = np.array(
+            jax.vmap(compute_ber, in_axes=(0, 0, None))(
+                jnp.array(labels_all), jnp.array(pred_labels), num_bits
+            )
         )
+        burst_ber_list = burst_ber_arr.tolist()
+    else:
+        burst_ber_list = [0.0] * len(pred_theta_all)
 
     # 4. Computational Efficiency Profiling
     profile_dict = compute_computational_profile(
-        model,
-        sample_shape=(1, 1024, 2),
+        model=model,
+        latency_s=total_infer_time,
+        burst_len=1024,
         batch_size=batch_size,
-        total_eval_time=total_infer_time,
-        num_bursts=num_samples,
     )
-    metrics.update({f"profile/{k}": float(v) for k, v in profile_dict.items()})
+    metrics.update(profile_dict)
 
     # 5. SNR Stratified Breakdown
-    stratified = compute_snr_stratified_metrics(theta_true, pred_theta_all, rx_flow_all, tx_all, labels_all, constellation)
-    metrics.update(stratified)
+    snrs = theta_true[:, 0]
+    stratified = compute_snr_stratified_metrics(
+        snrs=snrs,
+        nrmse_per_burst=burst_nrmse,
+        evm_db_per_burst=np.array(burst_evm_db_list),
+        ber_per_burst=np.array(burst_ber_list),
+    )
+    for regime, r_data in stratified.items():
+        for k, v in r_data.items():
+            if not np.isnan(v):
+                metrics[f"{regime}/{k}"] = float(v)
 
     # 6. Aim Visualization Figures
     if logger is not None:
