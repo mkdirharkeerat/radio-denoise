@@ -1,6 +1,7 @@
 """Stage 2 training engine: Stochastic Flow Matching Denoiser."""
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -186,8 +187,10 @@ def train_stage2(
         experiment_name=config.experiment_name,
         aim_repo=config.aim_repo,
     )
+    # Distinct checkpoint subfolder per run (based on run_name) to prevent overwriting
+    ckpt_dir = Path(config.checkpoint_dir) / logger.run_name
     checkpoint_mgr = ModelCheckpointManager(
-        directory=config.checkpoint_dir,
+        directory=ckpt_dir,
         max_to_keep=3,
     )
 
@@ -242,7 +245,9 @@ def train_stage2(
             logger.log_metrics(step, val_metrics, prefix="val")
             val_evm = val_metrics.get("evm_db", float("inf"))
 
-            if val_evm < best_evm_db:
+            # Only save checkpoints after the first 15% of the run has elapsed
+            min_save_step = int(config.num_steps * 0.15)
+            if step >= min_save_step and val_evm < best_evm_db:
                 best_evm_db = val_evm
                 checkpoint_mgr.save(
                     step,
@@ -250,6 +255,8 @@ def train_stage2(
                     opt_state=optimizer,
                     extra_metadata={"val_evm_db": best_evm_db},
                 )
+            elif val_evm < best_evm_db:
+                best_evm_db = val_evm
 
             pbar.set_postfix(
                 {

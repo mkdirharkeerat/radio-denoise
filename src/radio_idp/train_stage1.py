@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -69,9 +70,10 @@ class Stage1TrainConfig:
     experiment_name: str = "stage1_estimator"
     seed: int = 42
     sobol_points: int = 2**18
-    lambda_physics: float = 1.0
+    lambda_physics: float = 0.05
     lambda_taps: float = 1.0
     use_physics_loss: bool = True
+    physics_warmup_steps: int = 2500
 
 
 def stage1_loss_fn(
@@ -345,8 +347,11 @@ def train_stage1(
         aim_repo=config.aim_repo,
     )
     logger.log_params(asdict(config))
+
+    # Distinct checkpoint subfolder per run (based on run_name) to prevent overwriting
+    ckpt_dir = Path(config.checkpoint_dir) / logger.run_name
     checkpoint_mgr = ModelCheckpointManager(
-        directory=config.checkpoint_dir,
+        directory=ckpt_dir,
         max_to_keep=3,
     )
 
@@ -374,7 +379,7 @@ def train_stage1(
     graphdef, state = nnx.split((model, optimizer))
 
     @jax.jit
-    def train_chunk(state, key, key_idx):
+    def train_chunk(state, key, key_idx, current_lambda_phys):
         def step_fn(carry, step_key):
             state_val, k_idx = carry
             k_batch, k_idx_new = jax.random.split(k_idx)
@@ -412,7 +417,7 @@ def train_stage1(
                     pred_theta = LOWER_BOUNDS + pred_u * (UPPER_BOUNDS - LOWER_BOUNDS)
                     taps_inv = pred_taps if pred_taps is not None else taps
                     x_hat = jax.vmap(invert_burst, in_axes=(0, 0, 0))(rx_full, pred_theta, taps_inv)
-                    loss_phys = config.lambda_physics * jnp.mean(jnp.abs(tx - x_hat) ** 2)
+                    loss_phys = current_lambda_phys * jnp.mean(jnp.abs(tx - x_hat) ** 2)
 
                 total_loss = loss_param + loss_taps + loss_phys
                 return total_loss, (loss_param, loss_taps, loss_phys)
@@ -448,6 +453,19 @@ def train_stage1(
     key_idx = jax.random.key(config.seed + 1)
 
     for step_start in pbar:
+        # Curriculum: zero physics loss during warm-up steps, then ramp up to lambda_physics
+        current_step = step_start + 50
+        if config.use_physics_loss:
+            if current_step <= config.physics_warmup_steps:
+                cur_lambda_phys = 0.0
+            else:
+                # Linear ramp-up over the next 2,500 steps to prevent sudden gradient shock
+                ramp_steps = max(1, config.physics_warmup_steps)
+                progress = min(1.0, (current_step - config.physics_warmup_steps) / ramp_steps)
+                cur_lambda_phys = float(config.lambda_physics * progress)
+        else:
+            cur_lambda_phys = 0.0
+
         key, subkey = jax.random.split(key)
         (
             state,
@@ -456,13 +474,12 @@ def train_stage1(
             avg_loss_param,
             avg_loss_taps,
             avg_loss_phys,
-        ) = train_chunk(state, subkey, key_idx)
+        ) = train_chunk(state, subkey, key_idx, cur_lambda_phys)
         loss_val = float(avg_loss)
         loss_param_val = float(avg_loss_param)
         loss_taps_val = float(avg_loss_taps)
         loss_phys_val = float(avg_loss_phys)
 
-        current_step = step_start + 50
         current_lr = float(schedule(current_step))
 
         # Primary Aim ML dashboard tracking
@@ -497,7 +514,9 @@ def train_stage1(
             logger.log_metrics(current_step, val_metrics, prefix="val")
             nrmse_mean = val_metrics.get("nrmse/mean", float("inf"))
 
-            if nrmse_mean < best_nrmse:
+            # Only save checkpoints after the first 15% of the run has elapsed
+            min_save_step = int(config.num_steps * 0.15)
+            if current_step >= min_save_step and nrmse_mean < best_nrmse:
                 best_nrmse = nrmse_mean
                 checkpoint_mgr.save(
                     current_step,
@@ -505,6 +524,8 @@ def train_stage1(
                     opt_state=optimizer,
                     extra_metadata={"val_nrmse": best_nrmse},
                 )
+            elif nrmse_mean < best_nrmse:
+                best_nrmse = nrmse_mean
 
             pbar.set_postfix(
                 {
