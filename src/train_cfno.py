@@ -16,19 +16,20 @@ def main() -> None:
     seed = 42
 
     # 1. Instantiate High-Capacity Complex Fourier Neural Operator (C-FNO) + Continuous Flow Engine
-    # Tuned to maximize RTX 4060 GPU VRAM utilization (~5.5 - 6.2 GB allocated)
+    # Scaled to utilize ~5.5 - 6.5 GB out of 8 GB RTX 4060 GPU VRAM:
+    # d_model=256, modes=128, num_cfno_layers=6, vector_field_hidden=256
     model = CFNONeuralODEFlowEngine(
-        d_model=192,
-        modes=64,
-        num_cfno_layers=4,
-        vector_field_hidden=192,
+        d_model=256,
+        modes=128,
+        num_cfno_layers=6,
+        vector_field_hidden=256,
         rngs=nnx.Rngs(seed),
     )
 
     # 2. Configure training parameters with new Aim experiment
     train_config = radio_idp.CFNOTrainConfig(
         num_steps=50_000,
-        batch_size=32,
+        batch_size=48,
         sample_len=1024,
         learning_rate=1e-3,
         weight_decay=1e-4,

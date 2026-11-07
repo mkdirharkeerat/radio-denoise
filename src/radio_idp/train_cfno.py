@@ -14,6 +14,7 @@ from tqdm import tqdm
 
 import radio_idp
 from radio_idp.dataset import (
+    PARAM_NAMES,
     generate_single_burst,
     init_sobol_table,
     load_validation_bursts,
@@ -34,10 +35,12 @@ from radio_idp.utils.metrics import (
     compute_ser,
     compute_sinr_db,
     compute_slicing_distances,
+    compute_snr_stratified_metrics,
     compute_thd_compression,
     demap_symbols,
     generate_constellation_figure,
     generate_slicing_distance_figure,
+    generate_snr_breakdown_figures,
 )
 
 
@@ -73,6 +76,7 @@ def evaluate_cfno(
 ) -> dict[str, float]:
     """Evaluate C-FNO Neural ODE Flow Engine on validation set."""
     rx_full = val_data["rx_full"]
+    theta_true = val_data.get("params")
     tx_all = val_data.get("tx")
     labels_all = val_data.get("labels")
     constellation = jnp.array(val_data["constellation"]) if "constellation" in val_data else None
@@ -102,6 +106,8 @@ def evaluate_cfno(
     metrics: dict[str, float] = {}
 
     # Signal Restoration Metrics
+    burst_evm_db_list = []
+    burst_ber_list = []
     num_bits = 2
     if constellation is not None:
         num_const = len(constellation)
@@ -124,6 +130,13 @@ def evaluate_cfno(
         metrics.update(phase_metrics)
         metrics.update(thd_metrics)
 
+        burst_evm_db_arr = np.array(
+            jax.vmap(compute_evm_db)(jnp.array(tx_all), jnp.array(rx_flow_all))
+        )
+        burst_evm_db_list = burst_evm_db_arr.tolist()
+    else:
+        burst_evm_db_list = [0.0] * num_samples
+
     # Demodulation Metrics
     if labels_all is not None and constellation is not None:
         pred_labels = np.array(
@@ -141,14 +154,43 @@ def evaluate_cfno(
         metrics["gmi/bits_per_symbol"] = gmi_val
         metrics.update(slicing_dict)
 
+        burst_ber_arr = np.array(
+            jax.vmap(compute_ber, in_axes=(0, 0, None))(
+                jnp.array(labels_all), jnp.array(pred_labels), num_bits
+            )
+        )
+        burst_ber_list = burst_ber_arr.tolist()
+    else:
+        burst_ber_list = [0.0] * num_samples
+
     # Computational Efficiency Profiling
     profile_dict = compute_computational_profile(
         model=model,
         latency_s=total_infer_time,
-        burst_len=1024,
+        burst_len=rx_full.shape[1],
         batch_size=batch_size,
     )
     metrics.update(profile_dict)
+
+    # SNR Stratified Breakdown
+    if theta_true is not None:
+        snrs = theta_true[:, 0]
+        dummy_nrmse = np.zeros(num_samples, dtype=np.float32)
+        stratified = compute_snr_stratified_metrics(
+            snrs=snrs,
+            nrmse_per_burst=dummy_nrmse,
+            evm_db_per_burst=np.array(burst_evm_db_list),
+            ber_per_burst=np.array(burst_ber_list),
+        )
+        for regime, r_data in stratified.items():
+            for k, v in r_data.items():
+                if not np.isnan(v):
+                    metrics[f"{regime}/{k}"] = float(v)
+
+        if logger is not None:
+            snr_figs = generate_snr_breakdown_figures(stratified)
+            for fig_name, fig in snr_figs.items():
+                logger.log_figure(fig_name, fig, step=step, prefix="val")
 
     # Aim Visualization Figures
     if logger is not None:
