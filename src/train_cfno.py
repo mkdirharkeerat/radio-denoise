@@ -15,12 +15,13 @@ from radio_idp.models import CFNONeuralODEFlowEngine
 def main() -> None:
     seed = 42
 
-    # 1. Instantiate Complex Fourier Neural Operator (C-FNO) + Continuous Flow Engine
+    # 1. Instantiate High-Capacity Complex Fourier Neural Operator (C-FNO) + Continuous Flow Engine
+    # Tuned to maximize RTX 4060 GPU VRAM utilization (~5.5 - 6.2 GB allocated)
     model = CFNONeuralODEFlowEngine(
-        d_model=128,
-        modes=48,
+        d_model=192,
+        modes=64,
         num_cfno_layers=4,
-        vector_field_hidden=128,
+        vector_field_hidden=192,
         rngs=nnx.Rngs(seed),
     )
 
