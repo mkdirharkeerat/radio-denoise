@@ -1,7 +1,9 @@
 """Model architectures for radio-IDP."""
 
 from radio_idp.models.transformer_stage1 import TransformerStage1Estimator
+from radio_idp.models.unified_model import UnifiedRadioIDP
 
 __all__ = [
     "TransformerStage1Estimator",
+    "UnifiedRadioIDP",
 ]
