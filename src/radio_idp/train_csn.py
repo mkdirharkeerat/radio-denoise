@@ -23,9 +23,12 @@ from radio_idp.dataset import (
 from radio_idp.losses import (
     compute_constellation_entropy_loss,
     compute_differential_manifold_loss,
+    compute_log_power_regularization_loss,
     compute_pilot_anchor_loss,
     compute_power_regularization_loss,
     compute_soft_manifold_loss,
+    compute_voronoi_differential_loss,
+    compute_voronoi_manifold_loss,
     get_differential_constellation,
 )
 from radio_idp.models import ConstellationScoreNetwork
@@ -85,6 +88,8 @@ class CSNTrainConfig:
     lambda_entropy: float = 0.05
     lambda_power: float = 0.05
     lambda_anchor: float = 0.0  # 0.0 for pure blind, >0.0 for single pilot anchor
+    loss_type: str = "soft_centroid"  # "soft_centroid" (v1) or "voronoi" (v2)
+    power_loss_type: str = "quadratic"  # "quadratic" (v1) or "log" (v2)
 
 
 def evaluate_csn(
@@ -370,21 +375,30 @@ def train_csn(
                 denoised_iq = out["denoised_iq"]
                 denoised_complex = out["denoised_complex"]
 
-                # 1. Soft Manifold Attraction Loss
-                l_manifold, weights = compute_soft_manifold_loss(
-                    denoised_iq, const_iq, sigma=sigma_val
-                )
-
-                # 2. Differential Transition Manifold Loss (Rotation-Invariant)
-                l_diff = compute_differential_manifold_loss(
-                    denoised_complex, diff_const_iq, sigma=sigma_val
-                )
+                # 1. Manifold Attraction Loss (Voronoi soft-min or v1 soft-centroid)
+                if config.loss_type == "voronoi":
+                    l_manifold, weights = compute_voronoi_manifold_loss(
+                        denoised_iq, const_iq, sigma=sigma_val
+                    )
+                    l_diff = compute_voronoi_differential_loss(
+                        denoised_complex, diff_const_iq, sigma=sigma_val
+                    )
+                else:
+                    l_manifold, weights = compute_soft_manifold_loss(
+                        denoised_iq, const_iq, sigma=sigma_val
+                    )
+                    l_diff = compute_differential_manifold_loss(
+                        denoised_complex, diff_const_iq, sigma=sigma_val
+                    )
 
                 # 3. Constellation Utilization / Anti-Collapse Entropy Regularizer
                 l_entropy = compute_constellation_entropy_loss(weights)
 
                 # 4. Waveform Unit Power Constraint
-                l_power = compute_power_regularization_loss(denoised_iq)
+                if config.power_loss_type == "log":
+                    l_power = compute_log_power_regularization_loss(denoised_iq)
+                else:
+                    l_power = compute_power_regularization_loss(denoised_iq)
 
                 total_loss = (
                     config.lambda_manifold * l_manifold

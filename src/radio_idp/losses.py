@@ -13,18 +13,7 @@ def compute_soft_manifold_loss(
     constellation_iq: jax.Array,
     sigma: float | jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute soft-assignment constellation manifold attraction loss.
-
-    Args:
-        denoised_iq: Denoised real coordinates of shape (B, L, 2).
-        constellation_iq: Valid constellation alphabet points of shape (M, 2).
-        sigma: Kernel bandwidth parameter for soft assignment.
-
-    Returns:
-        tuple of (manifold_loss, assignment_weights)
-        manifold_loss: Scalar MSE between denoised points and their soft constellation centroid.
-        assignment_weights: Tensor of shape (B, L, M) with soft assignment probabilities.
-    """
+    """Compute soft-assignment constellation manifold attraction loss (v1 soft-centroid)."""
     # (B, L, 1, 2) - (1, 1, M, 2) -> (B, L, M, 2)
     diff = denoised_iq[:, :, None, :] - constellation_iq[None, None, :, :]
     dist_sq = jnp.sum(diff**2, axis=-1)  # (B, L, M)
@@ -37,6 +26,34 @@ def compute_soft_manifold_loss(
     soft_centroid = jnp.einsum("blm,md->bld", weights, constellation_iq)
 
     loss = jnp.mean(jnp.sum((denoised_iq - soft_centroid) ** 2, axis=-1))
+    return loss, weights
+
+
+def compute_voronoi_manifold_loss(
+    denoised_iq: jax.Array,
+    constellation_iq: jax.Array,
+    sigma: float | jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute soft-min Voronoi constellation manifold distance loss (v2).
+
+    Unlike soft-centroid loss (which evaluates to 0 at the origin due to constellation symmetry),
+    soft-min Voronoi loss computes the expected squared distance from each denoised point to the
+    constellation alphabet:
+        L = mean_{b,l} [ sum_m w_{b,l,m} * ||y_{b,l} - c_m||^2 ]
+
+    At the origin (0, 0), this evaluates to the mean constellation symbol power (~1.0 or ~0.2
+    for normalized alphabets), providing a persistent repulsive gradient that propels predictions
+    outward toward actual constellation clusters.
+    """
+    diff = denoised_iq[:, :, None, :] - constellation_iq[None, None, :, :]
+    dist_sq = jnp.sum(diff**2, axis=-1)  # (B, L, M)
+
+    sigma_safe = jnp.maximum(sigma, 0.01)
+    weights = jax.nn.softmax(-dist_sq / (2.0 * (sigma_safe**2)), axis=-1)  # (B, L, M)
+
+    # Expected distance to nearest constellation symbols
+    soft_min_dist = jnp.sum(weights * dist_sq, axis=-1)  # (B, L)
+    loss = jnp.mean(soft_min_dist)
     return loss, weights
 
 
@@ -84,6 +101,23 @@ def compute_differential_manifold_loss(
     return loss
 
 
+def compute_voronoi_differential_loss(
+    denoised_complex: jax.Array,
+    diff_constellation_iq: jax.Array,
+    sigma: float | jax.Array,
+) -> jax.Array:
+    """Compute soft-min Voronoi loss on differential symbol transitions.
+
+    Invariant to global constant phase rotations:
+        d_k = x_k * conj(x_{k-1}).
+    """
+    d_seq = denoised_complex[:, 1:] * jnp.conj(denoised_complex[:, :-1])
+    d_iq = jnp.stack([d_seq.real, d_seq.imag], axis=-1)  # (B, L-1, 2)
+
+    loss, _ = compute_voronoi_manifold_loss(d_iq, diff_constellation_iq, sigma=sigma)
+    return loss
+
+
 def compute_constellation_entropy_loss(weights: jax.Array) -> jax.Array:
     """Penalize constellation collapse by encouraging uniform utilization of all M symbols.
 
@@ -105,9 +139,24 @@ def compute_constellation_entropy_loss(weights: jax.Array) -> jax.Array:
 
 
 def compute_power_regularization_loss(denoised_iq: jax.Array, target_power: float = 1.0) -> jax.Array:
-    """Penalize average power drift from nominal unit power."""
+    """Penalize average power drift from nominal unit power (quadratic penalty)."""
     power = jnp.mean(denoised_iq[..., 0] ** 2 + denoised_iq[..., 1] ** 2)
     return (power - target_power) ** 2
+
+
+def compute_log_power_regularization_loss(
+    denoised_iq: jax.Array,
+    target_power: float = 1.0,
+) -> jax.Array:
+    """Penalize power deviations using symmetric log-space penalty: (log(P / target_power))^2.
+
+    As P -> 0, log(P) -> -inf, creating an asymptotically steep barrier that
+    strictly prevents amplitude collapse into the origin.
+    """
+    power = jnp.mean(denoised_iq[..., 0] ** 2 + denoised_iq[..., 1] ** 2)
+    power_safe = jnp.maximum(power, 1e-6)
+    log_ratio = jnp.log(power_safe / target_power)
+    return log_ratio ** 2
 
 
 def compute_pilot_anchor_loss(
