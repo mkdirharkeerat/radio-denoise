@@ -648,3 +648,95 @@ def generate_snr_breakdown_figure(
 ) -> go.Figure:
     """Return single-plot NRMSE SNR breakdown figure for backwards compatibility."""
     return generate_snr_breakdown_figures(regimes_data)["snr_nrmse"]
+
+
+# ---------------------------------------------------------------------------
+# Tier 4: Blind Manifold & Rotation-Invariant Metrics
+# ---------------------------------------------------------------------------
+
+
+def compute_blind_manifold_metrics(
+    rx_hat: np.ndarray,
+    constellation: np.ndarray | jax.Array,
+) -> dict[str, float]:
+    """Compute unsupervised manifold distance to nearest constellation point without ground truth."""
+    rx_flat = np.asarray(rx_hat).reshape(-1)
+    const = np.asarray(constellation)
+    # Shape: (|rx|, |const|)
+    dists = np.abs(rx_flat[:, None] - const[None, :])
+    min_dists = np.min(dists, axis=-1)
+    return {
+        "blind/manifold_distance_mean": float(np.mean(min_dists)),
+        "blind/manifold_distance_p50": float(np.percentile(min_dists, 50)),
+        "blind/manifold_distance_p90": float(np.percentile(min_dists, 90)),
+        "blind/manifold_distance_p99": float(np.percentile(min_dists, 99)),
+    }
+
+
+def compute_rotated_demapping_metrics(
+    rx_hat: np.ndarray,
+    labels: np.ndarray,
+    constellation: np.ndarray | jax.Array,
+    num_bits: int = 4,
+) -> dict[str, float]:
+    """Evaluate demodulation performance across candidate 4-fold quadrant rotations.
+
+    Resolves the 90-degree rotational symmetry inherent to blind QAM/PSK demodulation.
+    """
+    rx_arr = np.asarray(rx_hat)
+    const_jnp = jnp.array(constellation)
+    labels_jnp = jnp.array(labels)
+
+    best_ber = 1.0
+    best_ser = 1.0
+    best_angle = 0.0
+    candidate_angles = [0.0, 90.0, 180.0, 270.0]
+
+    for ang in candidate_angles:
+        phasor = float(np.cos(np.deg2rad(ang))) - 1j * float(np.sin(np.deg2rad(ang)))
+        rx_rot = rx_arr * phasor
+        pred_labels = np.array(
+            jax.vmap(demap_symbols, in_axes=(0, None))(jnp.array(rx_rot), const_jnp)
+        )
+        cur_ser = float(compute_ser(labels_jnp, jnp.array(pred_labels)))
+        cur_ber = float(compute_ber(labels_jnp, jnp.array(pred_labels), num_bits=num_bits))
+        if cur_ber < best_ber:
+            best_ber = cur_ber
+            best_ser = cur_ser
+            best_angle = ang
+
+    return {
+        "blind/demapped_ber_rotated_min": best_ber,
+        "blind/demapped_ser_rotated_min": best_ser,
+        "blind/best_rotation_deg": best_angle,
+    }
+
+
+def compute_differential_metrics(
+    rx_hat: np.ndarray,
+    tx: np.ndarray,
+    constellation: np.ndarray | jax.Array,
+    num_bits: int = 4,
+) -> dict[str, float]:
+    """Compute differential symbol transition error rate, invariant to constant phase rotations."""
+    rx_arr = np.asarray(rx_hat)
+    tx_arr = np.asarray(tx)
+
+    # Successive transition products
+    d_rx = rx_arr[:, 1:] * np.conj(rx_arr[:, :-1])
+    d_tx = tx_arr[:, 1:] * np.conj(tx_arr[:, :-1])
+
+    # Transition error power
+    diff_err_power = float(np.mean(np.abs(d_rx - d_tx) ** 2))
+    diff_ref_power = float(np.mean(np.abs(d_tx) ** 2) + 1e-12)
+    diff_evm_db = 10.0 * np.log10(max(diff_err_power / diff_ref_power, 1e-12))
+
+    # Differential phase error variance
+    prod = d_rx * np.conj(d_tx)
+    diff_phase_var = float(np.mean(np.var(np.angle(prod), axis=-1)))
+
+    return {
+        "blind/diff_evm_db": diff_evm_db,
+        "blind/diff_phase_variance": diff_phase_var,
+    }
+

@@ -7,6 +7,15 @@ import orbax.checkpoint as ocp
 from flax import nnx
 
 
+def _restore_int_keys(d: Any) -> Any:
+    """Recursively convert string integer keys to int for Flax NNX collections."""
+    if not isinstance(d, dict):
+        return d
+    if len(d) > 0 and all(isinstance(k, int) or (isinstance(k, str) and k.isdigit()) for k in d.keys()):
+        return {int(k) if isinstance(k, str) else k: _restore_int_keys(v) for k, v in d.items()}
+    return {k: _restore_int_keys(v) for k, v in d.items()}
+
+
 class ModelCheckpointManager:
     """Manages model and optimizer checkpoints using Orbax."""
 
@@ -101,7 +110,8 @@ class ModelCheckpointManager:
         )
 
         if model is not None and isinstance(model, nnx.Module):
-            nnx.update(model, restored["model"])
+            model_dict = _restore_int_keys(restored["model"])
+            nnx.update(model, model_dict)
 
         return step, restored
 

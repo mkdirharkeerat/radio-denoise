@@ -1,0 +1,128 @@
+"""Blind Constellation Score and Manifold Loss Functions for radio-IDP.
+
+These loss functions operate completely blindly without requiring ground-truth
+transmitted sequences (tx) during training.
+"""
+
+import jax
+import jax.numpy as jnp
+
+
+def compute_soft_manifold_loss(
+    denoised_iq: jax.Array,
+    constellation_iq: jax.Array,
+    sigma: float | jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute soft-assignment constellation manifold attraction loss.
+
+    Args:
+        denoised_iq: Denoised real coordinates of shape (B, L, 2).
+        constellation_iq: Valid constellation alphabet points of shape (M, 2).
+        sigma: Kernel bandwidth parameter for soft assignment.
+
+    Returns:
+        tuple of (manifold_loss, assignment_weights)
+        manifold_loss: Scalar MSE between denoised points and their soft constellation centroid.
+        assignment_weights: Tensor of shape (B, L, M) with soft assignment probabilities.
+    """
+    # (B, L, 1, 2) - (1, 1, M, 2) -> (B, L, M, 2)
+    diff = denoised_iq[:, :, None, :] - constellation_iq[None, None, :, :]
+    dist_sq = jnp.sum(diff**2, axis=-1)  # (B, L, M)
+
+    sigma_safe = jnp.maximum(sigma, 0.01)
+    weights = jax.nn.softmax(-dist_sq / (2.0 * (sigma_safe**2)), axis=-1)  # (B, L, M)
+
+    # Soft centroid on the constellation manifold
+    # einsum: (B, L, M) x (M, 2) -> (B, L, 2)
+    soft_centroid = jnp.einsum("blm,md->bld", weights, constellation_iq)
+
+    loss = jnp.mean(jnp.sum((denoised_iq - soft_centroid) ** 2, axis=-1))
+    return loss, weights
+
+
+def get_differential_constellation(constellation_iq: jax.Array) -> jax.Array:
+    """Precompute unique pairwise transition products for differential constellation loss.
+
+    Args:
+        constellation_iq: Real IQ constellation coordinates of shape (M, 2).
+
+    Returns:
+        Array of shape (K, 2) containing unique transition products c_i * conj(c_j).
+    """
+    import numpy as np
+
+    c_complex = np.array(constellation_iq[:, 0] + 1j * constellation_iq[:, 1])
+    diff_matrix = c_complex[:, None] * np.conj(c_complex[None, :])
+    diff_flat = diff_matrix.ravel()
+    unique_pts = np.unique(np.round(diff_flat, 4))
+    return jnp.stack([jnp.array(unique_pts.real), jnp.array(unique_pts.imag)], axis=-1)
+
+
+def compute_differential_manifold_loss(
+    denoised_complex: jax.Array,
+    diff_constellation_iq: jax.Array,
+    sigma: float | jax.Array,
+) -> jax.Array:
+    """Compute soft-assignment loss on differential symbol transitions.
+
+    Invariant to global constant phase rotations:
+    d_k = x_k * conj(x_{k-1}).
+
+    Args:
+        denoised_complex: Denoised complex burst of shape (B, L).
+        diff_constellation_iq: Real IQ coordinates of transition alphabet of shape (K, 2).
+        sigma: Kernel bandwidth.
+
+    Returns:
+        Scalar differential manifold loss.
+    """
+    # Successive transition products: (B, L-1)
+    d_seq = denoised_complex[:, 1:] * jnp.conj(denoised_complex[:, :-1])
+    d_iq = jnp.stack([d_seq.real, d_seq.imag], axis=-1)  # (B, L-1, 2)
+
+    loss, _ = compute_soft_manifold_loss(d_iq, diff_constellation_iq, sigma=sigma)
+    return loss
+
+
+def compute_constellation_entropy_loss(weights: jax.Array) -> jax.Array:
+    """Penalize constellation collapse by encouraging uniform utilization of all M symbols.
+
+    Computes KL divergence from empirical symbol assignment distribution to uniform distribution.
+
+    Args:
+        weights: Soft assignment weights of shape (B, L, M).
+
+    Returns:
+        Scalar KL divergence loss. D_KL >= 0, equals 0 when all symbols are equally used.
+    """
+    m_classes = weights.shape[-1]
+    # Average assignment across the batch and sequence: (M,)
+    mean_weights = jnp.mean(weights, axis=(0, 1))
+
+    # KL(p || uniform) = sum p_m * log(p_m * M)
+    kl_div = jnp.sum(mean_weights * jnp.log(m_classes * mean_weights + 1e-12))
+    return kl_div
+
+
+def compute_power_regularization_loss(denoised_iq: jax.Array, target_power: float = 1.0) -> jax.Array:
+    """Penalize average power drift from nominal unit power."""
+    power = jnp.mean(denoised_iq[..., 0] ** 2 + denoised_iq[..., 1] ** 2)
+    return (power - target_power) ** 2
+
+
+def compute_pilot_anchor_loss(
+    denoised_iq: jax.Array,
+    anchor_iq: jax.Array,
+    pilot_idx: int = 0,
+) -> jax.Array:
+    """Anchor a single pilot symbol to break rotational quadrant ambiguity.
+
+    Args:
+        denoised_iq: Denoised sequence (B, L, 2).
+        anchor_iq: Known pilot coordinate (2,).
+        pilot_idx: Index of pilot symbol (default: 0).
+
+    Returns:
+        Scalar MSE between denoised symbol at pilot_idx and anchor coordinate.
+    """
+    return jnp.mean((denoised_iq[:, pilot_idx, :] - anchor_iq[None, :]) ** 2)

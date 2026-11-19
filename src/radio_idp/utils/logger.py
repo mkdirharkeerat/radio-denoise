@@ -58,6 +58,7 @@ class ExperimentLogger:
             metrics: Dictionary of metric names to values.
             prefix: Optional category prefix (e.g. 'train', 'val').
         """
+        step = int(step)
         now_iso = datetime.now().isoformat()
         json_record: dict[str, Any] = {
             "step": step,
@@ -98,6 +99,7 @@ class ExperimentLogger:
             prefix: Optional category prefix (e.g. 'val', 'benchmark').
             save_to_disk: Whether to persist a PNG under run_dir/plots/.
         """
+        step = int(step)
         if save_to_disk:
             try:
                 plots_dir = self.run_dir / "plots"

@@ -22,3 +22,11 @@ checkpoints/
 # Aim ML
 .aim/
 */.aim/
+
+# JAX / XLA persistent compilation cache
+.jax_cache/
+*/.jax_cache/
+
+# Local run logs
+runs/csn_*
+runs/test_*
