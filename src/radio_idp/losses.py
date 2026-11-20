@@ -175,3 +175,23 @@ def compute_pilot_anchor_loss(
         Scalar MSE between denoised symbol at pilot_idx and anchor coordinate.
     """
     return jnp.mean((denoised_iq[:, pilot_idx, :] - anchor_iq[None, :]) ** 2)
+
+
+def compute_phase_continuity_loss(theta_res: jax.Array) -> jax.Array:
+    """Compute total variation penalty on residual phase increments to enforce temporal smoothness.
+
+    Computes the mean squared second-order difference (acceleration / jerk penalty):
+        vel = diff(theta_res, axis=1)
+        acc = diff(vel, axis=1)
+        loss = mean(acc^2)
+
+    Args:
+        theta_res: Cumulative residual phase array of shape (B, L, 1) or (B, L) in radians.
+
+    Returns:
+        Scalar mean squared acceleration loss.
+    """
+    vel = jnp.diff(theta_res, axis=1)
+    acc = jnp.diff(vel, axis=1)
+    return jnp.mean(acc**2)
+

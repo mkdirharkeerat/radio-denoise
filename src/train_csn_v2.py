@@ -1,12 +1,17 @@
 """Train Next-Gen Constellation Voronoi Denoiser (CSN-v2) for radio-IDP.
 
 This model incorporates:
-  1. Soft-min Voronoi Manifold loss (strictly non-zero at origin).
-  2. Asymptotic log-ratio power regularization barrier (lambda_power=2.0).
-  3. Gated additive displacement with learnable blend factor to prevent signal cancellation.
-  4. Burst-level RMS power stabilization.
-  5. Single pilot symbol anchor (lambda_anchor=1.0) to break 4-fold rotational quadrant ambiguity.
-  6. Tighter sigma schedule (0.4 -> 0.02).
+  1. 10-channel Continuous Operator Manifold (CFO diff + Wirtinger + power dev).
+  2. Dual-Stream Constellation Bridge (bidirectional cross-attention).
+  3. Causal Temporal Attention with ALiBi relative positional bias + Highway bypass.
+  4. Decoupled Carrier Phase Derotation (BurstCFOHead + ResidualPhaseHead with cumsum).
+  5. Bounded Additive Displacement Head clamped to Voronoi interior: tanh(disp) * 0.316.
+  6. Gated blend factor: alpha = sigmoid(raw_blend - 2.0).
+  7. Soft-min Voronoi Manifold loss (strictly non-zero at origin).
+  8. Asymptotic log-ratio power barrier loss (lambda_power=2.0).
+  9. Phase continuity TV penalty (lambda_phase_tv=0.1).
+  10. Pilot anchor on symbol 0 (lambda_anchor=2.0) to break quadrant ambiguity.
+  11. Annealed differential loss schedule: lambda_diff: 2.0 -> 0.5.
 
 Experiment tracking is strictly isolated in Aim as 'csn_voronoi_denoiser'
 and checkpoints are saved in 'checkpoints/csn_voronoi_denoiser/'.
@@ -52,8 +57,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lr",
         type=float,
-        default=1e-3,
-        help="Peak learning rate (default: 1e-3).",
+        default=3e-4,
+        help="Peak learning rate (default: 3e-4).",
     )
     parser.add_argument(
         "--seed",
@@ -64,14 +69,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--anchor-weight",
         type=float,
-        default=1.0,
-        help="Pilot anchor loss weight (default: 1.0). Set to 0.0 for pure blind.",
+        default=2.0,
+        help="Pilot anchor loss weight (default: 2.0). Set to 0.0 for pure blind.",
     )
     parser.add_argument(
         "--power-weight",
         type=float,
         default=2.0,
         help="Log-ratio power barrier loss weight (default: 2.0).",
+    )
+    parser.add_argument(
+        "--phase-tv-weight",
+        type=float,
+        default=0.1,
+        help="Phase continuity TV penalty weight (default: 0.1).",
+    )
+    parser.add_argument(
+        "--val-interval",
+        type=int,
+        default=250,
+        help="Validation interval in steps (default: 250).",
     )
     parser.add_argument(
         "--resume",
@@ -98,14 +115,11 @@ def main() -> None:
         resume_target = "auto"
 
     # 1. Instantiate Next-Gen Constellation Voronoi Denoiser (CSN-v2)
-    # Features C-FNO spectral operator, dynamic Cross-Attention Constellation Bridge,
-    # gated residual head, and burst-level RMS power stabilization.
     model = ConstellationVoronoiDenoiser(
         d_model=128,
         modes=48,
         num_cfno_layers=4,
         num_cross_attn_heads=4,
-        num_refine_blocks=2,
         rngs=nnx.Rngs(seed),
     )
 
@@ -116,8 +130,8 @@ def main() -> None:
         sample_len=1024,
         learning_rate=args.lr,
         weight_decay=1e-4,
-        warmup_steps=500,
-        val_interval=500,
+        warmup_steps=2000,
+        val_interval=args.val_interval,
         val_bursts=1024,
         val_file="data/validation/val_sobol_16qam_32k.nc",
         checkpoint_dir="checkpoints/csn_voronoi_denoiser",
@@ -129,20 +143,26 @@ def main() -> None:
         loss_type="voronoi",
         power_loss_type="log",
         sigma_start=0.4,
-        sigma_end=0.02,
+        sigma_end=0.01,
         lambda_manifold=1.0,
         lambda_diff=0.5,
+        lambda_diff_start=2.0,
+        lambda_diff_end=0.5,
         lambda_entropy=0.01,
         lambda_power=args.power_weight,
         lambda_anchor=args.anchor_weight,
+        lambda_phase_tv=args.phase_tv_weight,
     )
 
     print("=" * 65)
     print("Training Constellation Voronoi Denoiser (CSN-v2)")
-    print("Architecture: C-FNO + Voronoi Soft-Min + RMS Power Stabilizer")
+    print("Architecture: C-FNO + DualStreamBridge + CausalAttention + Voronoi Soft-Min")
     print(f"Aim Experiment: {train_config.experiment_name}")
     print(f"Checkpoints Dir: {train_config.checkpoint_dir}")
-    print(f"Pilot Anchor: lambda={train_config.lambda_anchor} | Power Barrier: lambda={train_config.lambda_power}")
+    print(
+        f"Weights: Anchor={train_config.lambda_anchor} | Power={train_config.lambda_power} | "
+        f"PhaseTV={train_config.lambda_phase_tv} | Diff={train_config.lambda_diff_start}->{train_config.lambda_diff_end}"
+    )
     print("=" * 65)
 
     train_results = radio_idp.train_csn(model, train_config)
@@ -151,6 +171,10 @@ def main() -> None:
     print(f"Best Validation EVM (dB): {train_results['best_evm_db']:.2f} dB")
     print(f"Checkpoints saved in: {train_config.checkpoint_dir}")
     print(f"Aim logs saved in: {train_results['run_dir']}")
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

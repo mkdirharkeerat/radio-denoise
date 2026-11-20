@@ -16,6 +16,52 @@ from radio_idp.models.cfno_flow_engine import (
 )
 
 
+def build_enhanced_operator_manifold(rx_burst: jax.Array) -> jax.Array:
+    """Construct 10-channel continuous operator manifold in real representation.
+
+    Channels:
+    [0]: Timestamp coordinate t_i = i / L in [0, 1] (Continuous resolution invariance)
+    [1]: In-Phase Re(y(t_i))
+    [2]: Quadrature Im(y(t_i))
+    [3]: Conjugate In-Phase Re(y*(t_i)) = Re(y(t_i))
+    [4]: Conjugate Quadrature Im(y*(t_i)) = -Im(y(t_i)) (Wirtinger non-circular geometry for IQ imbalance)
+    [5]: Instantaneous Power P(t_i) = |y(t_i)|^2 (Rapp HPA non-linear saturation domain)
+    [6]: Power deviation P(t_i) - mean(P(t_i)) (Zero-mean HPA saturation signature)
+    [7]: Instantaneous CFO phase diff: angle(y[t] * conj(y[t-1]))
+    [8]: Differential I-product: Re(y[t] * conj(y[t-1]))
+    [9]: Differential Q-product: Im(y[t] * conj(y[t-1]))
+
+    Args:
+        rx_burst: Complex received signal of shape (B, L).
+
+    Returns:
+        Tensor of shape (B, L, 10).
+    """
+    b_size, seq_len = rx_burst.shape
+    t_grid = jnp.broadcast_to(
+        jnp.linspace(0.0, 1.0, seq_len, dtype=jnp.float32)[None, :, None],
+        (b_size, seq_len, 1),
+    )
+    re_y = rx_burst.real[:, :, None]
+    im_y = rx_burst.imag[:, :, None]
+    re_conj = re_y
+    im_conj = -im_y
+    power = re_y**2 + im_y**2
+    power_dev = power - jnp.mean(power, axis=1, keepdims=True)
+
+    y_prev = jnp.roll(rx_burst, 1, axis=1).at[:, 0].set(0.0)
+    diff_prod = rx_burst * jnp.conj(y_prev)
+    delta_phi = jnp.angle(diff_prod)[:, :, None]
+    diff_re = diff_prod.real[:, :, None]
+    diff_im = diff_prod.imag[:, :, None]
+
+    return jnp.concatenate(
+        [t_grid, re_y, im_y, re_conj, im_conj, power, power_dev, delta_phi, diff_re, diff_im],
+        axis=-1,
+    )
+
+
+
 class ConstellationEmbedding(nnx.Module):
     """Embeds an M-ary 2D complex constellation manifold into d_model dimension.
 
@@ -222,15 +268,152 @@ class ConstellationScoreNetwork(nnx.Module):
         }
 
 
+class DualStreamConstellationBridge(nnx.Module):
+    """Bidirectional cross-attention: sequence tokens <-> constellation alphabet prior."""
+
+    def __init__(self, d_model: int, num_heads: int = 4, *, rngs: nnx.Rngs):
+        # Forward: sequence queries constellation alphabet tokens
+        self.fwd_attn = CrossAttentionBridge(d_model, num_heads, rngs=rngs)
+        # Reverse: constellation tokens query sequence to gather empirical cluster statistics
+        self.rev_attn = CrossAttentionBridge(d_model, num_heads, rngs=rngs)
+        # Gate: fuse sequence and updated constellation context
+        self.gate_proj = nnx.Linear(d_model * 2, d_model, rngs=rngs)
+        self.gate_norm = nnx.LayerNorm(d_model, rngs=rngs)
+
+    def __call__(self, seq_h: jax.Array, const_tokens: jax.Array) -> jax.Array:
+        # seq_h: (B, L, D)
+        # const_tokens: (B, M, D)
+        fwd_out = self.fwd_attn(seq_h, const_tokens)
+        rev_const = self.rev_attn(const_tokens, seq_h)
+        const_ctx = jnp.mean(rev_const, axis=1, keepdims=True)  # (B, 1, D)
+        concat = jnp.concatenate(
+            [fwd_out, jnp.broadcast_to(const_ctx, fwd_out.shape)], axis=-1
+        )
+        return self.gate_norm(nnx.gelu(self.gate_proj(concat)))
+
+
+class CausalTemporalAttention(nnx.Module):
+    """Causal MHSA with ALiBi relative positional bias for phase-coherent temporal modeling."""
+
+    def __init__(self, d_model: int, num_heads: int = 4, *, rngs: nnx.Rngs):
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+
+        self.q_proj = nnx.Linear(d_model, d_model, rngs=rngs)
+        self.k_proj = nnx.Linear(d_model, d_model, rngs=rngs)
+        self.v_proj = nnx.Linear(d_model, d_model, rngs=rngs)
+        self.out_proj = nnx.Linear(d_model, d_model, rngs=rngs)
+
+        self.norm = nnx.LayerNorm(d_model, rngs=rngs)
+        self.ff_1 = nnx.Linear(d_model, d_model * 2, rngs=rngs)
+        self.ff_2 = nnx.Linear(d_model * 2, d_model, rngs=rngs)
+        self.norm2 = nnx.LayerNorm(d_model, rngs=rngs)
+
+    def _alibi_bias(self, L: int) -> jax.Array:
+        """ALiBi slopes: head h gets slope 2^(-(h+1)*8/H)."""
+        slopes = jnp.array([2.0 ** (-(i + 1) * 8.0 / self.num_heads) for i in range(self.num_heads)])
+        positions = jnp.arange(L)
+        rel = positions[None, :] - positions[:, None]  # (L, L), rel[i, j] = j - i
+        # For j <= i (causal), signed distance is i - j = -rel >= 0
+        bias = -slopes[:, None, None] * jnp.maximum(-rel[None, :, :], 0)
+        # Causal mask: future positions (j > i, rel > 0) get large negative
+        bias = jnp.where(rel[None, :, :] > 0, -1e9, bias)
+        return bias
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        # x: (B, L, D)
+        B, L, D = x.shape
+        q = self.q_proj(x).reshape(B, L, self.num_heads, self.head_dim).swapaxes(1, 2)
+        k = self.k_proj(x).reshape(B, L, self.num_heads, self.head_dim).swapaxes(1, 2)
+        v = self.v_proj(x).reshape(B, L, self.num_heads, self.head_dim).swapaxes(1, 2)
+
+        scale = 1.0 / jnp.sqrt(self.head_dim)
+        scores = jnp.matmul(q, k.swapaxes(-1, -2)) * scale
+        bias = self._alibi_bias(L)
+        scores = scores + bias[None, :, :, :]
+
+        weights = jax.nn.softmax(scores, axis=-1)
+        context = jnp.matmul(weights, v).swapaxes(1, 2).reshape(B, L, D)
+        attended = self.out_proj(context)
+
+        h = self.norm(x + attended)
+        h2 = self.ff_2(nnx.gelu(self.ff_1(h)))
+        return self.norm2(h + h2)
+
+
+class HighwayGatedBlock(nnx.Module):
+    """Highway Network bypass with -1.0 bias initialization (~73% passthrough at init)."""
+
+    def __init__(self, inner_block: nnx.Module, d_model: int, *, rngs: nnx.Rngs):
+        self.block = inner_block
+        self.gate_proj = nnx.Linear(
+            d_model,
+            d_model,
+            kernel_init=nnx.initializers.zeros,
+            bias_init=nnx.initializers.constant(-1.0),
+            rngs=rngs,
+        )
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        T = jax.nn.sigmoid(self.gate_proj(x))
+        Fx = self.block(x)
+        return T * Fx + (1.0 - T) * x
+
+
+class BurstCFOHead(nnx.Module):
+    """Estimates a single normalized CFO scalar per burst from global average pool."""
+
+    def __init__(self, d_model: int, *, rngs: nnx.Rngs):
+        self.pool_proj = nnx.Linear(d_model, d_model // 2, rngs=rngs)
+        self.cfo_proj = nnx.Linear(
+            d_model // 2,
+            1,
+            bias_init=nnx.initializers.zeros,
+            rngs=rngs,
+        )
+
+    def __call__(self, h: jax.Array) -> jax.Array:
+        h_pool = jnp.mean(h, axis=1)  # (B, D)
+        h_cfo = nnx.gelu(self.pool_proj(h_pool))
+        return jnp.tanh(self.cfo_proj(h_cfo))  # (B, 1)
+
+
+class ResidualPhaseHead(nnx.Module):
+    """Per-symbol phase increment prediction with cumulative integration: theta_res(t) = cumsum(delta_theta)."""
+
+    def __init__(self, d_model: int, *, rngs: nnx.Rngs):
+        self.proj = nnx.Linear(d_model, d_model // 2, rngs=rngs)
+        self.d_proj = nnx.Linear(
+            d_model // 2,
+            1,
+            bias_init=nnx.initializers.zeros,
+            rngs=rngs,
+        )
+
+    def __call__(self, h: jax.Array) -> jax.Array:
+        h2 = nnx.gelu(self.proj(h))
+        delta_theta = (jnp.pi / 4.0) * jnp.tanh(self.d_proj(h2))  # (B, L, 1)
+        theta_res = jnp.cumsum(delta_theta, axis=1)  # (B, L, 1)
+        return theta_res
+
+
 class ConstellationVoronoiDenoiser(nnx.Module):
     """Next-Gen Constellation Voronoi Denoiser (CSN-v2) for radio-IDP.
 
     Features:
-      1. Continuous 6D Operator Manifold + C-FNO Spectral Core.
-      2. Cross-Attention Constellation Alphabet Tokenizer.
-      3. Gated Residual Head with learnable blend factor alpha to prevent signal cancellation.
-      4. Burst-level RMS power stabilization to strictly prevent origin collapse.
-      5. Full carrier phasor derotation head.
+      1. 10-channel Continuous Operator Manifold (build_enhanced_operator_manifold).
+      2. Complex Fourier Neural Operator (C-FNO) Spectral Core.
+      3. DualStreamConstellationBridge (bidirectional seq <-> alphabet cross-attention).
+      4. CausalTemporalAttention with ALiBi relative positional bias.
+      5. HighwayGatedBlock with -1.0 bias initialization (~73% passthrough at init).
+      6. Decoupled Carrier Phase Derotation:
+         - BurstCFOHead: Single normalized CFO scalar per burst from global average pool.
+         - ResidualPhaseHead: Per-symbol phase increment with cumulative integration (cumsum).
+         - Total derotation: theta(t) = 2*pi*f_cfo*t + theta_res(t).
+      7. Bounded Additive Displacement Head: tanh(disp) * 0.316 (hard clamp to Voronoi interior).
+      8. Gated blend factor: alpha = sigmoid(raw_blend - 2.0).
+      9. No forward-pass global RMS scaling (log-ratio power barrier loss handles power conservation).
     """
 
     def __init__(
@@ -239,14 +422,15 @@ class ConstellationVoronoiDenoiser(nnx.Module):
         modes: int = 48,
         num_cfno_layers: int = 4,
         num_cross_attn_heads: int = 4,
-        num_refine_blocks: int = 2,
+        num_refine_blocks: int = 1,
         *,
         rngs: nnx.Rngs,
+        **kwargs,
     ):
         self.d_model = d_model
 
-        # 1. Continuous Operator Manifold Lift
-        self.lift = PointwiseLift(in_channels=6, d_model=d_model, rngs=rngs)
+        # 1. Continuous Operator Manifold Lift (10 channels)
+        self.lift = PointwiseLift(in_channels=10, d_model=d_model, rngs=rngs)
 
         # 2. Complex Fourier Neural Operator (C-FNO)
         self.cfno = ComplexFourierNeuralOperator(
@@ -257,32 +441,38 @@ class ConstellationVoronoiDenoiser(nnx.Module):
         self.seq_proj = nnx.Linear(d_model * 2, d_model, rngs=rngs)
         self.seq_norm = nnx.LayerNorm(d_model, rngs=rngs)
 
-        # 4. Constellation Alphabet Tokenizer & Cross-Attention Bridge
+        # 4. Constellation Alphabet Tokenizer & Dual-Stream Bridge
         self.const_embed = ConstellationEmbedding(d_model=d_model, rngs=rngs)
-        self.cross_attn = CrossAttentionBridge(
+        self.dual_bridge = DualStreamConstellationBridge(
             d_model=d_model, num_heads=num_cross_attn_heads, rngs=rngs
         )
 
-        # 5. Temporal refinement convolutions
-        self.refine_blocks = nnx.List(
-            [TemporalRefinementBlock(d_model=d_model, rngs=rngs) for _ in range(num_refine_blocks)]
+        # 5. Causal Temporal Attention with Highway Gated bypass
+        temporal_attn = CausalTemporalAttention(
+            d_model=d_model, num_heads=num_cross_attn_heads, rngs=rngs
         )
+        self.temporal = HighwayGatedBlock(temporal_attn, d_model=d_model, rngs=rngs)
 
-        # 6. Denoising Heads: Residual displacement + Carrier phase correction + Gated blend
+        # 6. Decoupled Carrier Phase Derotation Heads
+        self.cfo_head = BurstCFOHead(d_model=d_model, rngs=rngs)
+        self.phase_head = ResidualPhaseHead(d_model=d_model, rngs=rngs)
+
+        # 7. Gated Blend & Bounded Displacement Heads
+        self.head_blend = nnx.Linear(d_model, 1, rngs=rngs)
         self.head_displacement = nnx.Sequential(
             nnx.Linear(d_model, d_model // 2, rngs=rngs),
             nnx.gelu,
-            nnx.Linear(d_model // 2, 2, rngs=rngs),
+            nnx.Linear(
+                d_model // 2,
+                2,
+                kernel_init=nnx.initializers.uniform(0.01),
+                bias_init=nnx.initializers.zeros,
+                rngs=rngs,
+            ),
         )
 
-        self.head_phasor = nnx.Sequential(
-            nnx.Linear(d_model, d_model // 2, rngs=rngs),
-            nnx.gelu,
-            nnx.Linear(d_model // 2, 2, rngs=rngs),
-        )
-
-        # Learnable blend gating to prevent unconstrained cancellation of rx signal
-        self.head_blend = nnx.Linear(d_model, 1, rngs=rngs)
+        # min decision distance for normalized 16-QAM is ~0.632; half is 0.316
+        self.max_disp = 0.316
 
     def __call__(
         self,
@@ -296,8 +486,8 @@ class ConstellationVoronoiDenoiser(nnx.Module):
         else:
             const_real = constellation_iq
 
-        # 1. Build continuous operator manifold (B, L, 6)
-        manifold = build_continuous_operator_manifold(rx_burst)
+        # 1. Build continuous 10-channel operator manifold
+        manifold = build_enhanced_operator_manifold(rx_burst)
 
         # 2. Lift to complex latent function and apply C-FNO spectral layers
         v = self.lift(manifold)
@@ -307,59 +497,53 @@ class ConstellationVoronoiDenoiser(nnx.Module):
         c_real = jnp.concatenate([c_complex.real, c_complex.imag], axis=-1)
         seq_h = self.seq_norm(nnx.gelu(self.seq_proj(c_real)))
 
-        # 4. Embed constellation alphabet tokens
+        # 4. Embed constellation alphabet tokens & Dual-Stream Cross-Attention
         const_tokens = self.const_embed(const_real)
         const_tokens_batch = jnp.broadcast_to(
             const_tokens[None, :, :], (b_size, const_tokens.shape[0], self.d_model)
         )
+        fused = self.dual_bridge(seq_h, const_tokens_batch)
 
-        # 5. Cross-attention
-        fused = self.cross_attn(seq_h, const_tokens_batch)
+        # 5. Causal Temporal Attention with Highway Network bypass
+        h = self.temporal(fused)
 
-        # 6. Temporal refinement convolutions
-        h = fused
-        for block in self.refine_blocks:
-            h = block(h)
+        # 6. Decoupled Carrier Phase Derotation
+        t_grid = jnp.linspace(0.0, 1.0, seq_len, dtype=jnp.float32)
+        f_cfo = self.cfo_head(h)  # (B, 1)
+        theta_cfo = 2.0 * jnp.pi * f_cfo[:, :, None] * t_grid[None, :, None]  # (B, L, 1)
+        theta_res = self.phase_head(h)  # (B, L, 1)
+        theta_total = theta_cfo + theta_res  # (B, L, 1)
+        theta = theta_total[..., 0]  # (B, L)
 
-        # 7. Predict residual symbol displacement, carrier phasor, and blend gate
-        disp = self.head_displacement(h)  # (B, L, 2)
-        raw_phasor = self.head_phasor(h)  # (B, L, 2)
-        raw_blend = self.head_blend(h)  # (B, L, 1)
-
-        # Normalize phasor to unit circle for pure phase derotation
-        phasor_norm = jnp.sqrt(jnp.sum(raw_phasor**2, axis=-1, keepdims=True) + 1e-12)
-        unit_phasor = raw_phasor / phasor_norm  # [cos(phi), sin(phi)]
-
-        # Sigmoid gate with -2.0 bias offset: starts at alpha ~ 0.12 so signal power is preserved
-        alpha = jax.nn.sigmoid(raw_blend - 2.0)  # (B, L, 1)
+        cos_p = jnp.cos(theta)
+        sin_p = jnp.sin(theta)
 
         # Raw received coordinates
         rx_iq = jnp.stack([rx_burst.real, rx_burst.imag], axis=-1)
 
-        # Apply carrier derotation
-        cos_p = unit_phasor[..., 0]
-        sin_p = unit_phasor[..., 1]
+        # Apply carrier derotation: (I + jQ) * (cos(theta) - j*sin(theta))
         derot_r = rx_iq[..., 0] * cos_p + rx_iq[..., 1] * sin_p
         derot_i = rx_iq[..., 1] * cos_p - rx_iq[..., 0] * sin_p
         derot_iq = jnp.stack([derot_r, derot_i], axis=-1)
 
-        # Gated additive displacement
-        unnorm_iq = derot_iq + alpha * disp
+        # 7. Bounded Additive Displacement & Gated Blend
+        alpha = jax.nn.sigmoid(self.head_blend(h) - 2.0)  # (B, L, 1)
+        disp_raw = self.head_displacement(h)  # (B, L, 2)
+        disp = jnp.tanh(disp_raw) * self.max_disp
 
-        # Burst-level RMS power stabilizer: prevents power collapsing toward origin
-        burst_rms = jnp.sqrt(
-            jnp.mean(jnp.sum(unnorm_iq**2, axis=-1, keepdims=True), axis=1, keepdims=True) + 1e-8
-        )
-        norm_scale = 0.5 * (1.0 / burst_rms) + 0.5
-        denoised_iq = unnorm_iq * norm_scale
+        # Do NOT apply forward-pass global RMS scaling
+        denoised_iq = derot_iq + alpha * disp
         denoised_complex = denoised_iq[..., 0] + 1j * denoised_iq[..., 1]
 
         return {
             "denoised_complex": denoised_complex,
             "denoised_iq": denoised_iq,
-            "phasor": unit_phasor,
+            "theta_cfo": theta_cfo[..., 0],
+            "theta_res": theta_res[..., 0],
+            "theta": theta,
+            "blend_alpha": alpha,
             "displacement": disp,
             "derotated_iq": derot_iq,
-            "blend_alpha": alpha,
-            "norm_scale": norm_scale,
+            "phasor": jnp.stack([cos_p, sin_p], axis=-1),
         }
+

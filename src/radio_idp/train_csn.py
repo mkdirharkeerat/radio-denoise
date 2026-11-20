@@ -24,6 +24,7 @@ from radio_idp.losses import (
     compute_constellation_entropy_loss,
     compute_differential_manifold_loss,
     compute_log_power_regularization_loss,
+    compute_phase_continuity_loss,
     compute_pilot_anchor_loss,
     compute_power_regularization_loss,
     compute_soft_manifold_loss,
@@ -85,9 +86,12 @@ class CSNTrainConfig:
     sigma_end: float = 0.05
     lambda_manifold: float = 1.0
     lambda_diff: float = 0.5
+    lambda_diff_start: float = 2.0
+    lambda_diff_end: float = 0.5
     lambda_entropy: float = 0.05
     lambda_power: float = 0.05
     lambda_anchor: float = 0.0  # 0.0 for pure blind, >0.0 for single pilot anchor
+    lambda_phase_tv: float = 0.1
     loss_type: str = "soft_centroid"  # "soft_centroid" (v1) or "voronoi" (v2)
     power_loss_type: str = "quadratic"  # "quadratic" (v1) or "log" (v2)
 
@@ -362,11 +366,12 @@ def train_csn(
                 batch_keys, theta, constellation, config.sample_len
             )
 
-            # Compute annealed sigma
+            # Compute annealed sigma and lambda_diff
             progress = jnp.clip(cur_step / float(config.num_steps), 0.0, 1.0)
             sigma_val = config.sigma_end + 0.5 * (config.sigma_start - config.sigma_end) * (
                 1.0 + jnp.cos(jnp.pi * progress)
             )
+            lambda_diff_val = config.lambda_diff_start * (1.0 - progress) + config.lambda_diff_end * progress
 
             m, opt = nnx.merge(graphdef, state_val)
 
@@ -402,24 +407,32 @@ def train_csn(
 
                 total_loss = (
                     config.lambda_manifold * l_manifold
-                    + config.lambda_diff * l_diff
+                    + lambda_diff_val * l_diff
                     + config.lambda_entropy * l_entropy
                     + config.lambda_power * l_power
                 )
 
+                # 5. Pilot Anchor Loss on symbol 0
+                l_anchor = jnp.array(0.0, dtype=jnp.float32)
                 if config.lambda_anchor > 0.0:
-                    l_anchor = compute_pilot_anchor_loss(denoised_iq, const_iq[0])
+                    l_anchor = compute_pilot_anchor_loss(denoised_iq, const_iq[0], pilot_idx=0)
                     total_loss = total_loss + config.lambda_anchor * l_anchor
 
-                return total_loss, (l_manifold, l_diff, l_entropy, l_power)
+                # 6. Phase Continuity TV Regularization Loss
+                l_phase_tv = jnp.array(0.0, dtype=jnp.float32)
+                if "theta_res" in out and config.lambda_phase_tv > 0.0:
+                    l_phase_tv = compute_phase_continuity_loss(out["theta_res"])
+                    total_loss = total_loss + config.lambda_phase_tv * l_phase_tv
 
-            (loss, (loss_man, loss_df, loss_ent, loss_pow)), grads = nnx.value_and_grad(
+                return total_loss, (l_manifold, l_diff, l_entropy, l_power, l_phase_tv, l_anchor)
+
+            (loss, (loss_man, loss_df, loss_ent, loss_pow, loss_ptv, loss_anc)), grads = nnx.value_and_grad(
                 loss_fn, has_aux=True
             )(m)
             opt.update(m, grads)
 
             _, new_state = nnx.split((m, opt))
-            metrics_tuple = (loss, loss_man, loss_df, loss_ent, loss_pow, sigma_val)
+            metrics_tuple = (loss, loss_man, loss_df, loss_ent, loss_pow, loss_ptv, loss_anc, sigma_val, lambda_diff_val)
             return (new_state, k_idx_new, cur_step + 1), metrics_tuple
 
         chunk_size = 5
@@ -453,7 +466,7 @@ def train_csn(
             state, subkey, key_idx, jnp.int32(global_step)
         )
         global_step = int(global_step)
-        l_tot, l_man, l_df, l_ent, l_pow, sig_cur = (float(v) for v in avg_losses)
+        l_tot, l_man, l_df, l_ent, l_pow, l_ptv, l_anc, sig_cur, lam_diff_cur = (float(v) for v in avg_losses)
 
         cur_lr = float(lr_schedule(global_step))
         logger.log_metrics(
@@ -464,7 +477,10 @@ def train_csn(
                 "loss_diff": l_df,
                 "loss_entropy": l_ent,
                 "loss_power": l_pow,
+                "loss_phase_tv": l_ptv,
+                "loss_anchor": l_anc,
                 "sigma_anneal": sig_cur,
+                "lambda_diff": lam_diff_cur,
                 "learning_rate": cur_lr,
             },
             prefix="train",
@@ -475,7 +491,8 @@ def train_csn(
                 "loss": f"{l_tot:.4f}",
                 "manifold": f"{l_man:.4f}",
                 "diff": f"{l_df:.4f}",
-                "sigma": f"{sig_cur:.3f}",
+                "ptv": f"{l_ptv:.4f}",
+                "sig": f"{sig_cur:.3f}",
             }
         )
 
