@@ -29,13 +29,19 @@ from radio_idp.losses import (
     compute_pilot_anchor_loss,
     compute_power_regularization_loss,
     compute_quadrant_consistency_loss,
+    compute_ring_radius_loss,
     compute_soft_manifold_loss,
     compute_voronoi_differential_loss,
     compute_voronoi_manifold_loss,
     get_differential_constellation,
 )
 from radio_idp.models import ConstellationScoreNetwork
-from radio_idp.modulation import get_qam_constellation
+from radio_idp.modulation import (
+    get_apsk_constellation,
+    get_psk_constellation,
+    get_qam_constellation,
+    get_qpsk_constellation,
+)
 from radio_idp.utils.checkpoint import ModelCheckpointManager
 from radio_idp.utils.logger import ExperimentLogger
 from radio_idp.utils.metrics import (
@@ -75,6 +81,7 @@ class CSNTrainConfig:
     val_interval: int = 500
     val_bursts: int = 1024
     val_file: str = "data/validation/val_sobol_16qam_32k.nc"
+    modulation: str = "auto"  # "auto", "qpsk", "16apsk", "16qam", "8psk", etc.
     checkpoint_dir: str = "checkpoints/csn_denoiser"
     log_dir: str = "runs"
     aim_repo: str = "."
@@ -94,6 +101,7 @@ class CSNTrainConfig:
     lambda_power: float = 0.05
     lambda_anchor: float = 0.0  # 0.0 for pure blind, >0.0 for single pilot anchor
     lambda_phase_tv: float = 0.1
+    lambda_ring: float = 0.0    # Ring radius regularizer (e.g. 0.5 for QPSK unit circle)
     loss_type: str = "soft_centroid"  # "soft_centroid" (v1) or "voronoi" (v2)
     power_loss_type: str = "quadratic"  # "quadratic" (v1) or "log" (v2)
 
@@ -344,8 +352,30 @@ def train_csn(
     )
     optimizer = nnx.Optimizer(model, opt_transform, wrt=nnx.Param)
 
-    # Precompute target constellation and transition dictionary
-    constellation = get_qam_constellation(num_bits=4)
+    # Precompute target constellation and transition dictionary dynamically
+    val_data = load_validation_bursts(config.val_file, max_bursts=config.val_bursts)
+
+    mod = config.modulation.lower().strip()
+    if mod == "auto":
+        if "constellation" in val_data:
+            constellation = jnp.array(val_data["constellation"])
+        else:
+            constellation = get_qam_constellation(num_bits=4)
+    elif mod in ("qpsk", "4qam"):
+        constellation = get_qpsk_constellation()
+    elif mod == "16apsk":
+        constellation = get_apsk_constellation(num_bits=4, gamma=2.75)
+    elif mod == "32apsk":
+        constellation = get_apsk_constellation(num_bits=5)
+    elif mod == "8psk":
+        constellation = get_psk_constellation(num_bits=3)
+    elif mod == "16qam":
+        constellation = get_qam_constellation(num_bits=4)
+    elif mod == "64qam":
+        constellation = get_qam_constellation(num_bits=6)
+    else:
+        raise ValueError(f"Unknown modulation: {config.modulation}")
+
     const_iq = jnp.stack([constellation.real, constellation.imag], axis=-1)
     diff_const_iq = get_differential_constellation(const_iq)
 
@@ -453,6 +483,12 @@ def train_csn(
                 )
                 total_loss = total_loss + lambda_ber_proxy_val * l_ber_proxy
 
+                # 9. Ring Radius Regularization Loss (for constant-modulus or ring-based constellations)
+                l_ring = jnp.array(0.0, dtype=jnp.float32)
+                if config.lambda_ring > 0.0:
+                    l_ring = compute_ring_radius_loss(denoised_iq, target_radius=1.0)
+                    total_loss = total_loss + config.lambda_ring * l_ring
+
                 return total_loss, (
                     l_manifold,
                     l_diff,
@@ -462,6 +498,7 @@ def train_csn(
                     l_anchor,
                     l_quadrant,
                     l_ber_proxy,
+                    l_ring,
                 )
 
             (
@@ -475,6 +512,7 @@ def train_csn(
                     loss_anc,
                     loss_quad,
                     loss_ber,
+                    loss_rng,
                 ),
             ), grads = nnx.value_and_grad(loss_fn, has_aux=True)(m)
             opt.update(m, grads)
@@ -490,6 +528,7 @@ def train_csn(
                 loss_anc,
                 loss_quad,
                 loss_ber,
+                loss_rng,
                 sigma_val,
                 lambda_diff_val,
                 lambda_quadrant_val,
@@ -504,8 +543,6 @@ def train_csn(
         )
         avg_losses = tuple(jnp.mean(x) for x in losses_matrix)
         return final_state, final_k_idx, final_step, avg_losses
-
-    val_data = load_validation_bursts(config.val_file, max_bursts=config.val_bursts)
 
     best_evm_db = float("inf")
     best_ber_rot = 1.0
@@ -538,6 +575,7 @@ def train_csn(
             l_anc,
             l_quad,
             l_ber,
+            l_rng,
             sig_cur,
             lam_diff_cur,
             lam_quad_cur,
@@ -557,6 +595,7 @@ def train_csn(
                 "loss_anchor": l_anc,
                 "loss_quadrant": l_quad,
                 "loss_ber_proxy": l_ber,
+                "loss_ring": l_rng,
                 "sigma_anneal": sig_cur,
                 "lambda_diff": lam_diff_cur,
                 "lambda_quadrant": lam_quad_cur,

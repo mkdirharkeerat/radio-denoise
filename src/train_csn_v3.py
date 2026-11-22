@@ -43,6 +43,13 @@ def parse_args() -> argparse.Namespace:
         description="Train Constellation Voronoi Denoiser v3 (CSN-v3) with Blind 4th-Power Phase Sync."
     )
     parser.add_argument(
+        "--modulation",
+        type=str,
+        default="qpsk",
+        choices=["qpsk", "16apsk", "32apsk", "8psk", "16qam", "64qam"],
+        help="Target modulation alphabet (default: qpsk).",
+    )
+    parser.add_argument(
         "--steps",
         type=int,
         default=50_000,
@@ -57,8 +64,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lr",
         type=float,
-        default=2e-4,
-        help="Peak learning rate (default: 2e-4).",
+        default=3e-4,
+        help="Peak learning rate (default: 3e-4).",
     )
     parser.add_argument(
         "--seed",
@@ -75,14 +82,38 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--phase-tv-weight",
         type=float,
-        default=0.05,
-        help="Phase continuity TV penalty weight (default: 0.05).",
+        default=0.02,
+        help="Phase continuity TV penalty weight (default: 0.02).",
+    )
+    parser.add_argument(
+        "--ring-weight",
+        type=float,
+        default=None,
+        help="Ring radius loss weight (default: 0.5 for QPSK, 0.0 otherwise).",
     )
     parser.add_argument(
         "--val-interval",
         type=int,
         default=250,
         help="Validation interval in steps (default: 250).",
+    )
+    parser.add_argument(
+        "--val-file",
+        type=str,
+        default=None,
+        help="Validation NetCDF file (default: data/validation/val_sobol_<mod>_32k.nc).",
+    )
+    parser.add_argument(
+        "--experiment-name",
+        type=str,
+        default=None,
+        help="Aim experiment name.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=str,
+        default=None,
+        help="Checkpoints directory.",
     )
     parser.add_argument(
         "--resume",
@@ -101,12 +132,30 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     seed = args.seed
+    mod = args.modulation.lower().strip()
 
     resume_target = None
     if args.resume_dir:
         resume_target = args.resume_dir
     elif args.resume:
         resume_target = "auto"
+
+    # Default file paths and experiment names according to modulation
+    val_file = args.val_file or f"data/validation/val_sobol_{mod}_32k.nc"
+    exp_name = args.experiment_name or f"csn_v3_{mod}"
+    ckpt_dir = args.checkpoint_dir or f"checkpoints/csn_v3_{mod}"
+
+    # Modulation-specific loss configuration
+    if mod == "qpsk":
+        lambda_quad_start = 0.0
+        lambda_quad_end = 0.0
+        lambda_ring = 0.5 if args.ring_weight is None else args.ring_weight
+        phase_tv_weight = args.phase_tv_weight if args.phase_tv_weight != 0.05 else 0.02
+    else:
+        lambda_quad_start = 0.0
+        lambda_quad_end = 1.0
+        lambda_ring = 0.0 if args.ring_weight is None else args.ring_weight
+        phase_tv_weight = args.phase_tv_weight
 
     # 1. Instantiate Constellation Voronoi Denoiser v3 (CSN-v3)
     model = ConstellationVoronoiDenoiserV3(
@@ -127,11 +176,12 @@ def main() -> None:
         warmup_steps=3000,
         val_interval=args.val_interval,
         val_bursts=1024,
-        val_file="data/validation/val_sobol_16qam_32k.nc",
-        checkpoint_dir="checkpoints/csn_v3_fourth_power",
+        val_file=val_file,
+        modulation=mod,
+        checkpoint_dir=ckpt_dir,
         log_dir="runs",
         aim_repo=".",
-        experiment_name="csn_v3_fourth_power",
+        experiment_name=exp_name,
         seed=seed,
         resume_from=resume_target,
         loss_type="voronoi",
@@ -144,21 +194,23 @@ def main() -> None:
         lambda_entropy=0.01,
         lambda_power=args.power_weight,
         lambda_anchor=0.0,  # Pilot anchor REMOVED: 100% blind training
-        lambda_phase_tv=args.phase_tv_weight,
-        lambda_quadrant_start=0.0,
-        lambda_quadrant_end=1.0,
+        lambda_phase_tv=phase_tv_weight,
+        lambda_ring=lambda_ring,
+        lambda_quadrant_start=lambda_quad_start,
+        lambda_quadrant_end=lambda_quad_end,
         lambda_ber_proxy_start=0.0,
         lambda_ber_proxy_end=0.5,
     )
 
     print("=" * 65)
-    print("Training Constellation Voronoi Denoiser v3 (CSN-v3)")
+    print(f"Training Constellation Voronoi Denoiser v3 (CSN-v3) on {mod.upper()}")
     print("Architecture: 12-ch C-FNO [64,24,64,24] + Power-Conditioned DualStream + 4th-Power Sync")
     print(f"Aim Experiment: {train_config.experiment_name}")
     print(f"Checkpoints Dir: {train_config.checkpoint_dir}")
+    print(f"Validation File: {train_config.val_file}")
     print(
         f"Weights: Power={train_config.lambda_power} | PhaseTV={train_config.lambda_phase_tv} | "
-        f"Diff={train_config.lambda_diff_start}->{train_config.lambda_diff_end} | "
+        f"Ring={train_config.lambda_ring} | Diff={train_config.lambda_diff_start}->{train_config.lambda_diff_end} | "
         f"Quadrant={train_config.lambda_quadrant_start}->{train_config.lambda_quadrant_end} | "
         f"BERProxy={train_config.lambda_ber_proxy_start}->{train_config.lambda_ber_proxy_end} | "
         f"Anchor={train_config.lambda_anchor} (BLIND)"

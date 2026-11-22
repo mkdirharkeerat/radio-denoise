@@ -271,3 +271,18 @@ def compute_differential_ber_proxy_loss(
     max_log_w = jnp.max(log_w, axis=-1)  # (B, L-1)
     return -jnp.mean(max_log_w)
 
+
+def compute_ring_radius_loss(denoised_iq: jax.Array, target_radius: float = 1.0) -> jax.Array:
+    """Penalize deviation from target ring radius (e.g. 1.0 for QPSK unit circle).
+
+    Args:
+        denoised_iq: Real IQ tensor of shape (B, L, 2).
+        target_radius: Expected radius of the constellation ring.
+
+    Returns:
+        Mean squared error between symbol radii and target radius.
+    """
+    r = jnp.sqrt(jnp.sum(denoised_iq**2, axis=-1) + 1e-8)
+    return jnp.mean((r - target_radius) ** 2)
+
+

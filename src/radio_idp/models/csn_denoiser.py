@@ -677,9 +677,12 @@ class FourthPowerPhaseExtractor(nnx.Module):
 
     def __call__(self, h: jax.Array, rx_burst: jax.Array) -> dict[str, jax.Array]:
         # 1. Closed-form 4th-power estimate of base carrier phase
+        # Note: For symmetric square/star constellations (QPSK, 16-QAM, APSK), E[s^4] is negative real (angle pi).
+        # Therefore, E[y^4] = E[s^4] e^{j4*theta} = -|E[s^4]| e^{j4*theta} = |E[s^4]| e^{j(4*theta + pi)}.
+        # To recover 4*theta cleanly, we take angle(-y4_mean) = angle(e^{j4*theta}) = 4*theta.
         y4 = rx_burst**4                              # (B, L)
         y4_mean = jnp.mean(y4, axis=1)                # (B,) complex
-        phi4 = jnp.angle(y4_mean)                     # (B,) in (-pi, pi]
+        phi4 = jnp.angle(-y4_mean)                    # (B,) in (-pi, pi]
         phi_base = phi4 / 4.0                         # (B,) principal 4th-power angle
 
         # 2. Learned quadrant logits from global pooled features
