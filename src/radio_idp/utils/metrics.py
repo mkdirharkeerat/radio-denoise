@@ -712,11 +712,36 @@ def compute_rotated_demapping_metrics(
     }
 
 
+def differential_demap(
+    denoised_complex: jax.Array | np.ndarray,
+    constellation: jax.Array | np.ndarray,
+) -> jax.Array:
+    """Hard-decision differential demapper mapping transition products to nearest constellation symbols.
+
+    Args:
+        denoised_complex: Denoised complex sequence of shape (B, L).
+        constellation: Complex constellation points of shape (M,).
+
+    Returns:
+        Demapped transition labels of shape (B, L-1).
+    """
+    rx_arr = jnp.array(denoised_complex)
+    d_seq = rx_arr[:, 1:] * jnp.conj(rx_arr[:, :-1])
+    d_iq = jnp.stack([d_seq.real, d_seq.imag], axis=-1)
+    const_arr = jnp.array(constellation)
+    const_iq = jnp.stack([const_arr.real, const_arr.imag], axis=-1)
+
+    diff = d_iq[:, :, None, :] - const_iq[None, None, :, :]
+    dist_sq = jnp.sum(diff**2, axis=-1)
+    return jnp.argmin(dist_sq, axis=-1)
+
+
 def compute_differential_metrics(
     rx_hat: np.ndarray,
     tx: np.ndarray,
     constellation: np.ndarray | jax.Array,
     num_bits: int = 4,
+    labels: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Compute differential symbol transition error rate, invariant to constant phase rotations."""
     rx_arr = np.asarray(rx_hat)
@@ -735,8 +760,17 @@ def compute_differential_metrics(
     prod = d_rx * np.conj(d_tx)
     diff_phase_var = float(np.mean(np.var(np.angle(prod), axis=-1)))
 
-    return {
+    res = {
         "blind/diff_evm_db": diff_evm_db,
         "blind/diff_phase_variance": diff_phase_var,
     }
+
+    if labels is not None:
+        labels_arr = np.asarray(labels)
+        diff_labels_true = labels_arr[:, 1:] ^ labels_arr[:, :-1]
+        pred_diff = np.array(differential_demap(rx_arr, constellation))
+        diff_ber = float(compute_ber(jnp.array(diff_labels_true), jnp.array(pred_diff), num_bits=num_bits))
+        res["blind/diff_ber"] = diff_ber
+
+    return res
 

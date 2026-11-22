@@ -22,11 +22,13 @@ from radio_idp.dataset import (
 )
 from radio_idp.losses import (
     compute_constellation_entropy_loss,
+    compute_differential_ber_proxy_loss,
     compute_differential_manifold_loss,
     compute_log_power_regularization_loss,
     compute_phase_continuity_loss,
     compute_pilot_anchor_loss,
     compute_power_regularization_loss,
+    compute_quadrant_consistency_loss,
     compute_soft_manifold_loss,
     compute_voronoi_differential_loss,
     compute_voronoi_manifold_loss,
@@ -94,6 +96,12 @@ class CSNTrainConfig:
     lambda_phase_tv: float = 0.1
     loss_type: str = "soft_centroid"  # "soft_centroid" (v1) or "voronoi" (v2)
     power_loss_type: str = "quadratic"  # "quadratic" (v1) or "log" (v2)
+
+    # v3 Blind 4th-Power and Differential Proxy Hyperparameters
+    lambda_quadrant_start: float = 0.0
+    lambda_quadrant_end: float = 1.0
+    lambda_ber_proxy_start: float = 0.0
+    lambda_ber_proxy_end: float = 0.5
 
 
 def evaluate_csn(
@@ -218,7 +226,7 @@ def evaluate_csn(
 
     if tx_all is not None and constellation is not None:
         diff_dict = compute_differential_metrics(
-            rx_denoised_all, tx_all, constellation, num_bits=num_bits
+            rx_denoised_all, tx_all, constellation, num_bits=num_bits, labels=labels_all
         )
         metrics.update(diff_dict)
 
@@ -372,6 +380,8 @@ def train_csn(
                 1.0 + jnp.cos(jnp.pi * progress)
             )
             lambda_diff_val = config.lambda_diff_start * (1.0 - progress) + config.lambda_diff_end * progress
+            lambda_quadrant_val = config.lambda_quadrant_start * (1.0 - progress) + config.lambda_quadrant_end * progress
+            lambda_ber_proxy_val = config.lambda_ber_proxy_start * (1.0 - progress) + config.lambda_ber_proxy_end * progress
 
             m, opt = nnx.merge(graphdef, state_val)
 
@@ -412,7 +422,7 @@ def train_csn(
                     + config.lambda_power * l_power
                 )
 
-                # 5. Pilot Anchor Loss on symbol 0
+                # 5. Pilot Anchor Loss on symbol 0 (DEPRECATED: 0.0 for v3)
                 l_anchor = jnp.array(0.0, dtype=jnp.float32)
                 if config.lambda_anchor > 0.0:
                     l_anchor = compute_pilot_anchor_loss(denoised_iq, const_iq[0], pilot_idx=0)
@@ -424,15 +434,67 @@ def train_csn(
                     l_phase_tv = compute_phase_continuity_loss(out["theta_res"])
                     total_loss = total_loss + config.lambda_phase_tv * l_phase_tv
 
-                return total_loss, (l_manifold, l_diff, l_entropy, l_power, l_phase_tv, l_anchor)
+                # 7. Quadrant Consistency Loss (Blind 4th-power supervision)
+                l_quadrant = jnp.array(0.0, dtype=jnp.float32)
+                if "quadrant_logits" in out:
+                    l_quadrant = compute_quadrant_consistency_loss(
+                        denoised_complex,
+                        out["quadrant_logits"],
+                        const_iq,
+                        sigma=sigma_val,
+                        phi_base=out.get("phi4_estimate"),
+                        theta_quadrant=out.get("theta_quadrant"),
+                    )
+                    total_loss = total_loss + lambda_quadrant_val * l_quadrant
 
-            (loss, (loss_man, loss_df, loss_ent, loss_pow, loss_ptv, loss_anc)), grads = nnx.value_and_grad(
-                loss_fn, has_aux=True
-            )(m)
+                # 8. Differential BER Proxy Loss (Max confidence in transition space)
+                l_ber_proxy = compute_differential_ber_proxy_loss(
+                    denoised_complex, diff_const_iq, sigma=sigma_val
+                )
+                total_loss = total_loss + lambda_ber_proxy_val * l_ber_proxy
+
+                return total_loss, (
+                    l_manifold,
+                    l_diff,
+                    l_entropy,
+                    l_power,
+                    l_phase_tv,
+                    l_anchor,
+                    l_quadrant,
+                    l_ber_proxy,
+                )
+
+            (
+                loss,
+                (
+                    loss_man,
+                    loss_df,
+                    loss_ent,
+                    loss_pow,
+                    loss_ptv,
+                    loss_anc,
+                    loss_quad,
+                    loss_ber,
+                ),
+            ), grads = nnx.value_and_grad(loss_fn, has_aux=True)(m)
             opt.update(m, grads)
 
             _, new_state = nnx.split((m, opt))
-            metrics_tuple = (loss, loss_man, loss_df, loss_ent, loss_pow, loss_ptv, loss_anc, sigma_val, lambda_diff_val)
+            metrics_tuple = (
+                loss,
+                loss_man,
+                loss_df,
+                loss_ent,
+                loss_pow,
+                loss_ptv,
+                loss_anc,
+                loss_quad,
+                loss_ber,
+                sigma_val,
+                lambda_diff_val,
+                lambda_quadrant_val,
+                lambda_ber_proxy_val,
+            )
             return (new_state, k_idx_new, cur_step + 1), metrics_tuple
 
         chunk_size = 5
@@ -466,7 +528,21 @@ def train_csn(
             state, subkey, key_idx, jnp.int32(global_step)
         )
         global_step = int(global_step)
-        l_tot, l_man, l_df, l_ent, l_pow, l_ptv, l_anc, sig_cur, lam_diff_cur = (float(v) for v in avg_losses)
+        (
+            l_tot,
+            l_man,
+            l_df,
+            l_ent,
+            l_pow,
+            l_ptv,
+            l_anc,
+            l_quad,
+            l_ber,
+            sig_cur,
+            lam_diff_cur,
+            lam_quad_cur,
+            lam_ber_cur,
+        ) = (float(v) for v in avg_losses)
 
         cur_lr = float(lr_schedule(global_step))
         logger.log_metrics(
@@ -479,8 +555,12 @@ def train_csn(
                 "loss_power": l_pow,
                 "loss_phase_tv": l_ptv,
                 "loss_anchor": l_anc,
+                "loss_quadrant": l_quad,
+                "loss_ber_proxy": l_ber,
                 "sigma_anneal": sig_cur,
                 "lambda_diff": lam_diff_cur,
+                "lambda_quadrant": lam_quad_cur,
+                "lambda_ber_proxy": lam_ber_cur,
                 "learning_rate": cur_lr,
             },
             prefix="train",
@@ -489,9 +569,9 @@ def train_csn(
         pbar.set_postfix(
             {
                 "loss": f"{l_tot:.4f}",
-                "manifold": f"{l_man:.4f}",
-                "diff": f"{l_df:.4f}",
-                "ptv": f"{l_ptv:.4f}",
+                "man": f"{l_man:.4f}",
+                "quad": f"{l_quad:.4f}",
+                "ber_p": f"{l_ber:.4f}",
                 "sig": f"{sig_cur:.3f}",
             }
         )
@@ -509,6 +589,7 @@ def train_csn(
 
             cur_evm_db = val_metrics.get("evm/db", float("inf"))
             cur_ber_rot = val_metrics.get("blind/demapped_ber_rotated_min", 1.0)
+            cur_diff_ber = val_metrics.get("blind/diff_ber", float("nan"))
 
             if cur_evm_db < best_evm_db:
                 best_evm_db = cur_evm_db
@@ -518,11 +599,14 @@ def train_csn(
                     extra_metadata={"val_evm_db": cur_evm_db, "ber_rotated_min": cur_ber_rot},
                 )
 
+            diff_ber_str = f" | Diff BER: {cur_diff_ber:.4f}" if not np.isnan(cur_diff_ber) else ""
             pbar.write(
                 f"Step {global_step:05d} | Val EVM: {cur_evm_db:.2f} dB | "
                 f"Rot-Min BER: {cur_ber_rot:.4f} | Diff EVM: {val_metrics.get('blind/diff_evm_db', 0.0):.2f} dB"
+                f"{diff_ber_str}"
             )
 
+    checkpoint_mgr.wait_until_finished()
     logger.close()
     return {
         "best_evm_db": best_evm_db,

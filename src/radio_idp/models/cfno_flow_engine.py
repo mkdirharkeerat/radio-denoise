@@ -141,14 +141,18 @@ class ComplexFourierNeuralOperator(nnx.Module):
     def __init__(
         self,
         d_model: int = 128,
-        modes: int = 48,
+        modes: int | list[int] | tuple[int, ...] = 48,
         num_layers: int = 4,
         *,
         rngs: nnx.Rngs,
     ):
+        if isinstance(modes, int):
+            modes_list = [modes] * num_layers
+        else:
+            modes_list = list(modes)
         self.blocks = nnx.List([
-            CFNOBlock(d_model=d_model, modes=modes, rngs=rngs)
-            for _ in range(num_layers)
+            CFNOBlock(d_model=d_model, modes=m, rngs=rngs)
+            for m in modes_list
         ])
 
     def __call__(self, v: jax.Array) -> jax.Array:

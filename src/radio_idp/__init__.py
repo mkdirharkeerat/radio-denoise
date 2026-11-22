@@ -64,7 +64,9 @@ from radio_idp.models import (
     CFNONeuralODEFlowEngine,
     ConstellationScoreNetwork,
     ConstellationVoronoiDenoiser,
+    ConstellationVoronoiDenoiserV3,
     DualDomainRadioIDP,
+    FourthPowerPhaseExtractor,
     TransformerStage1Estimator,
     UnifiedRadioIDP,
 )
@@ -100,6 +102,7 @@ __all__ = [
     "CSNTrainConfig",
     "ConstellationScoreNetwork",
     "ConstellationVoronoiDenoiser",
+    "ConstellationVoronoiDenoiserV3",
     "Stage1TrainConfig",
     "Stage2TrainConfig",
     "UnifiedTrainConfig",

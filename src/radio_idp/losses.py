@@ -195,3 +195,79 @@ def compute_phase_continuity_loss(theta_res: jax.Array) -> jax.Array:
     acc = jnp.diff(vel, axis=1)
     return jnp.mean(acc**2)
 
+
+def compute_quadrant_consistency_loss(
+    denoised_complex: jax.Array,
+    logits: jax.Array,
+    constellation_iq: jax.Array,
+    sigma: float | jax.Array,
+    phi_base: jax.Array | None = None,
+    theta_quadrant: jax.Array | None = None,
+) -> jax.Array:
+    """Find which quadrant rotation minimizes Voronoi loss, supervise classifier.
+
+    Blind loss: evaluates candidate quadrant rotations, finds the one that minimizes
+    the soft-min Voronoi distance to the constellation manifold, and uses that
+    as the stop-gradient target for cross-entropy on the quadrant logits.
+
+    Args:
+        denoised_complex: Denoised complex burst of shape (B, L).
+        logits: Quadrant classification logits of shape (B, 4).
+        constellation_iq: Real IQ coordinates of constellation of shape (M, 2).
+        sigma: Kernel bandwidth parameter.
+        phi_base: Optional principal 4th-power angle of shape (B,).
+        theta_quadrant: Optional soft-selected quadrant angle of shape (B,).
+
+    Returns:
+        Scalar cross-entropy loss.
+    """
+    rotations = jnp.array([0.0, jnp.pi / 2.0, jnp.pi, 3.0 * jnp.pi / 2.0])
+
+    if phi_base is not None and theta_quadrant is not None:
+        cand_angles = phi_base[:, None, None] + rotations[None, :, None] - theta_quadrant[:, None, None]
+        cand_complex = denoised_complex[:, None, :] * jnp.exp(1j * cand_angles)
+    else:
+        cand_complex = denoised_complex[:, None, :] * jnp.exp(1j * rotations[None, :, None])
+
+    cand_iq = jnp.stack([cand_complex.real, cand_complex.imag], axis=-1)  # (B, 4, L, 2)
+    diff = cand_iq[:, :, :, None, :] - constellation_iq[None, None, None, :, :]  # (B, 4, L, M, 2)
+    dist_sq = jnp.sum(diff**2, axis=-1)  # (B, 4, L, M)
+
+    sigma_safe = jnp.maximum(sigma, 0.01)
+    weights = jax.nn.softmax(-dist_sq / (2.0 * (sigma_safe**2)), axis=-1)
+    soft_min_dist = jnp.sum(weights * dist_sq, axis=-1)  # (B, 4, L)
+    burst_losses = jnp.mean(soft_min_dist, axis=-1)       # (B, 4)
+
+    k_target = jnp.argmin(jax.lax.stop_gradient(burst_losses), axis=-1)  # (B,)
+    target_one_hot = jax.nn.one_hot(k_target, 4)                        # (B, 4)
+    return -jnp.mean(
+        jnp.sum(target_one_hot * jax.nn.log_softmax(logits, axis=-1), axis=-1)
+    )
+
+
+def compute_differential_ber_proxy_loss(
+    denoised_complex: jax.Array,
+    diff_constellation_iq: jax.Array,
+    sigma: float | jax.Array,
+) -> jax.Array:
+    """Soft BER proxy: maximize soft-assignment confidence on differential transition space.
+
+    Args:
+        denoised_complex: Denoised complex burst of shape (B, L).
+        diff_constellation_iq: Real IQ coordinates of transition alphabet of shape (K, 2).
+        sigma: Kernel bandwidth parameter.
+
+    Returns:
+        Scalar confidence loss (negative mean maximum log-probability).
+    """
+    d_seq = denoised_complex[:, 1:] * jnp.conj(denoised_complex[:, :-1])
+    d_iq = jnp.stack([d_seq.real, d_seq.imag], axis=-1)  # (B, L-1, 2)
+
+    diff = d_iq[:, :, None, :] - diff_constellation_iq[None, None, :, :]
+    dist_sq = jnp.sum(diff**2, axis=-1)  # (B, L-1, K)
+
+    sigma_sq = jnp.maximum(sigma, 0.01) ** 2
+    log_w = jax.nn.log_softmax(-dist_sq / (2.0 * sigma_sq), axis=-1)  # (B, L-1, K)
+    max_log_w = jnp.max(log_w, axis=-1)  # (B, L-1)
+    return -jnp.mean(max_log_w)
+
