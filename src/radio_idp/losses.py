@@ -294,7 +294,7 @@ def compute_ring_radius_loss(denoised_iq: jax.Array, target_radius: float = 1.0)
 def align_c4_and_delay(
     x_hat: jax.Array,
     x_true: jax.Array,
-    max_delay: int = 2,
+    max_delay: int = 4,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Align x_hat to x_true over integer delays and discrete C4 rotations."""
     b_size, seq_len = x_hat.shape
@@ -311,9 +311,10 @@ def align_c4_and_delay(
         return mse, pred_rot
 
     delay_losses, delay_preds = jax.vmap(eval_delay_candidate)(d_range)
-    flat_losses = jnp.transpose(delay_losses, (1, 0, 2)).reshape((b_size, -1))
+    delay_penalty = (1e-4 * (d_range.astype(jnp.float32) ** 2))[None, :, None]  # (1, num_delays, 1)
+    selection_scores = (jnp.transpose(delay_losses, (1, 0, 2)) + delay_penalty).reshape((b_size, -1))
     flat_preds = jnp.transpose(delay_preds, (1, 0, 2, 3)).reshape((b_size, -1, l_valid))
-    best_idx = jax.lax.stop_gradient(jnp.argmin(flat_losses, axis=-1))
+    best_idx = jax.lax.stop_gradient(jnp.argmin(selection_scores, axis=-1))
     x_hat_aligned = flat_preds[jnp.arange(b_size), best_idx]
     c4_loss = jnp.mean(jnp.abs(x_hat_aligned - target_window) ** 2)
     return c4_loss, x_hat_aligned, target_window
@@ -322,7 +323,7 @@ def align_c4_and_delay(
 def compute_c4_alignment_loss(
     x_hat: jax.Array,
     x_true: jax.Array,
-    max_delay: int = 2,
+    max_delay: int = 4,
 ) -> jax.Array:
     """Discrete C4 rotation & integer delay symmetry-invariant loss."""
     c4_loss, _, _ = align_c4_and_delay(x_hat, x_true, max_delay=max_delay)

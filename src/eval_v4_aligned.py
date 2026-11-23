@@ -81,6 +81,18 @@ def parse_args() -> argparse.Namespace:
         help="Number of equalizer FIR taps (default: 21 for v4).",
     )
     parser.add_argument(
+        "--cma-steps",
+        type=int,
+        default=16,
+        help="Number of CMA pre-equalizer steps (default: 16).",
+    )
+    parser.add_argument(
+        "--max-delay",
+        type=int,
+        default=4,
+        help="Maximum integer delay search radius (default: 4).",
+    )
+    parser.add_argument(
         "--val-file",
         type=str,
         default="data/validation/val_sobol_qpsk_32k.nc",
@@ -100,14 +112,14 @@ def compute_aligned_metrics_vectorized(
     tx_all: jax.Array,       # (B, L)
     labels_all: jax.Array,   # (B, L)
     constellation: jax.Array,# (4,)
-    max_delay: int = 2,
+    max_delay: int = 4,
 ) -> dict[str, jax.Array]:
     """Purely mechanical delay-aligned metric computation following exact formulas.
 
-    1. l_valid = L - 2 * max_delay (1020).
+    1. l_valid = L - 2 * max_delay (e.g. 1016 for max_delay=4).
        tx_v = tx_all[:, max_delay : max_delay + l_valid]
        labels_v = labels_all[:, max_delay : max_delay + l_valid]
-    2. Evaluate all 20 (d, k) candidates (d in [-2, -1, 0, 1, 2], phasors = [1.0, 1j, -1.0, -1j]):
+    2. Evaluate all 4*(2*max_delay+1) (d, k) candidates (d in [-max_delay..max_delay], phasors = [1.0, 1j, -1.0, -1j]):
        - Select per-burst (best_d, best_k) minimizing mean(|z_window * phasor - tx_v|^2, axis=-1).
        - Extract z_aligned: (B, l_valid) using each burst's (best_d, best_k).
     3. Compute every metric strictly on (z_aligned, tx_v, labels_v):
@@ -118,14 +130,15 @@ def compute_aligned_metrics_vectorized(
        - Windowed-127 Cycle-Slip Decomposition
     """
     b_size, seq_len = z_all.shape
-    l_valid = seq_len - 2 * max_delay  # 1020
+    l_valid = seq_len - 2 * max_delay  # 1016 for max_delay=4
     tx_v = tx_all[:, max_delay : max_delay + l_valid]
     labels_v = labels_all[:, max_delay : max_delay + l_valid]
 
-    d_values = jnp.arange(-max_delay, max_delay + 1)  # [-2, -1, 0, 1, 2]
+    d_values = jnp.arange(-max_delay, max_delay + 1)
     phasors = jnp.array([1.0, 1j, -1.0, -1j], dtype=jnp.complex64)
+    num_delays = len(d_values)
+    num_cands = num_delays * 4
 
-    # Build 20 candidates of shape (20, B, l_valid)
     def extract_cand(d, k):
         start = max_delay + d
         z_win = jax.lax.dynamic_slice_in_dim(z_all, start, l_valid, axis=1)
@@ -133,12 +146,12 @@ def compute_aligned_metrics_vectorized(
 
     cand_grid = jax.vmap(
         lambda d: jax.vmap(lambda k: extract_cand(d, k))(jnp.arange(4))
-    )(d_values)  # (5, 4, B, l_valid)
-    # Reshape to (B, 20, l_valid)
-    cand_grid = jnp.transpose(cand_grid, (2, 0, 1, 3)).reshape((b_size, 20, l_valid))
+    )(d_values)  # (num_delays, 4, B, l_valid)
+    # Reshape to (B, num_cands, l_valid)
+    cand_grid = jnp.transpose(cand_grid, (2, 0, 1, 3)).reshape((b_size, num_cands, l_valid))
 
     # Minimize mean(|cand - tx_v|^2, axis=-1)
-    cand_mses = jnp.mean(jnp.abs(cand_grid - tx_v[:, None, :]) ** 2, axis=-1)  # (B, 20)
+    cand_mses = jnp.mean(jnp.abs(cand_grid - tx_v[:, None, :]) ** 2, axis=-1)  # (B, num_cands)
     best_cand_idx = jnp.argmin(cand_mses, axis=-1)  # (B,)
 
     best_d = d_values[best_cand_idx // 4]  # (B,)
@@ -158,16 +171,18 @@ def compute_aligned_metrics_vectorized(
 
     ser = jnp.mean(pred_labels != labels_v, axis=-1)  # (B,)
 
-    true_bits = jnp.stack([(labels_v >> 1) & 1, labels_v & 1], axis=-1)       # (B, l_valid, 2)
-    pred_bits = jnp.stack([(pred_labels >> 1) & 1, pred_labels & 1], axis=-1) # (B, l_valid, 2)
-    ber = jnp.mean(pred_bits != true_bits, axis=(-1, -2))                      # (B,)
+    num_bits = int(round(np.log2(constellation.shape[0])))
+    bit_shifts = jnp.arange(num_bits - 1, -1, -1)
+    true_bits = (labels_v[..., None] >> bit_shifts) & 1       # (B, l_valid, num_bits)
+    pred_bits = (pred_labels[..., None] >> bit_shifts) & 1   # (B, l_valid, num_bits)
+    ber = jnp.mean(pred_bits != true_bits, axis=(-1, -2))    # (B,)
 
     # True Wrapped Phase Var (rad^2): STRICTLY wrapped angle in [-pi, pi], NO unwrap!
     phase_diff_wrapped = jnp.angle(z_aligned * jnp.conj(tx_v))  # (B, l_valid)
     wrapped_phase_var = jnp.var(phase_diff_wrapped, axis=-1)    # (B,)
 
     # Windowed-127 Cycle-Slip Decomposition
-    # Slice z_aligned[:, :1016] and tx_v[:, :1016] into 8 windows of length 127
+    # Slice first 1016 symbols of z_aligned and tx_v into 8 windows of length 127
     z_slice = z_aligned[:, :1016]
     tx_slice = tx_v[:, :1016]
     labels_slice = labels_v[:, :1016]
@@ -195,7 +210,7 @@ def compute_aligned_metrics_vectorized(
 
     diff_win_const = z_win_flat[..., None] - constellation[None, None, :]
     pred_labels_win = jnp.argmin(jnp.abs(diff_win_const) ** 2, axis=-1)
-    pred_bits_win = jnp.stack([(pred_labels_win >> 1) & 1, pred_labels_win & 1], axis=-1)
+    pred_bits_win = (pred_labels_win[..., None] >> bit_shifts) & 1
     ber_win_burst = jnp.mean(pred_bits_win != true_bits_slice, axis=(-1, -2))
 
     return {
@@ -280,11 +295,11 @@ def compute_summary_stats(m_dict: dict[str, np.ndarray], mask: np.ndarray | None
     }
 
 
-def compute_delay_dist(best_d_arr: np.ndarray) -> dict[int, float]:
-    """Compute percentage distribution for d in [-2, -1, 0, 1, 2]."""
+def compute_delay_dist(best_d_arr: np.ndarray, max_delay: int = 4) -> dict[int, float]:
+    """Compute percentage distribution for d in [-max_delay..max_delay]."""
     total = len(best_d_arr)
     dist = {}
-    for d in [-2, -1, 0, 1, 2]:
+    for d in range(-max_delay, max_delay + 1):
         dist[d] = float(np.sum(best_d_arr == d) / total * 100.0) if total > 0 else 0.0
     return dist
 
@@ -309,7 +324,7 @@ def synthesize_burst_batch(
     k_data, k_taps, k_noise = jax.random.split(key, 3)
 
     labels = jax.random.randint(
-        k_data, shape=(b_size, sample_len), minval=0, maxval=4, dtype=jnp.int32
+        k_data, shape=(b_size, sample_len), minval=0, maxval=constellation.shape[0], dtype=jnp.int32
     )
     tx = constellation[labels]
 
@@ -396,6 +411,7 @@ def main() -> None:
         d_context=64,
         d_gru=args.d_gru,
         num_taps=args.num_taps,
+        cma_steps=args.cma_steps,
         rngs=nnx.Rngs(42),
     )
 
@@ -419,9 +435,11 @@ def main() -> None:
     @nnx.jit
     def run_inference_batch(m: nnx.Module, b_rx: jax.Array):
         out = m(b_rx)
+        f_s1 = out["f_cfo_stage1"] if "f_cfo_stage1" in out else out["f_cfo_hat"]
         res = {
             "x_hat": out["x_hat"],
             "f_cfo_hat": out["f_cfo_hat"],
+            "f_cfo_stage1": f_s1,
             "y_whitened": out["y_whitened"],
             "y_cfo": out["y_cfo"],
             "intermediate": out["intermediate"],
@@ -434,7 +452,7 @@ def main() -> None:
     _ = run_inference_batch(model, dummy_rx)
     print("-> Inference JIT warmup complete.")
 
-    jit_eval_aligned = jax.jit(compute_aligned_metrics_vectorized)
+    jit_eval_aligned = jax.jit(lambda z, tx, lbl, const: compute_aligned_metrics_vectorized(z, tx, lbl, const, max_delay=args.max_delay))
     # Warmup metric calculation
     _ = jit_eval_aligned(dummy_rx, dummy_rx, jnp.zeros((64, 1024), dtype=jnp.int32), jnp.array([1+1j, -1+1j, -1-1j, 1-1j])/jnp.sqrt(2.0))
     print("-> Metric JIT warmup complete.")
@@ -468,6 +486,7 @@ def main() -> None:
     for k in range(args.stages):
         all_stages[f"stage_3_{k+1}"] = []
     all_f_cfo_hat = []
+    all_f_cfo_s1 = []
 
     for i in range(0, n_val_bursts, batch_size):
         b_rx = jnp.array(rx_val[i : i + batch_size])
@@ -479,11 +498,14 @@ def main() -> None:
         for k in range(len(out["intermediate"])):
             all_stages[f"stage_3_{k+1}"].append(np.array(out["intermediate"][k]))
         all_f_cfo_hat.append(np.array(out["f_cfo_hat"]))
+        all_f_cfo_s1.append(np.array(out["f_cfo_stage1"]))
 
     for k in list(all_stages.keys()):
         all_stages[k] = np.concatenate(all_stages[k], axis=0)
     f_cfo_hat = np.concatenate(all_f_cfo_hat, axis=0).squeeze(-1)
+    f_cfo_s1 = np.concatenate(all_f_cfo_s1, axis=0).squeeze(-1)
     cfo_err = np.abs(f_cfo_hat - cfo_true)
+    cfo_s1_err = np.abs(f_cfo_s1 - cfo_true)
 
     regimes = {
         "All-SNR": np.ones(n_val_bursts, dtype=bool),
@@ -519,8 +541,8 @@ def main() -> None:
     final_cache = stage_metrics_cache[final_stage_key]
 
     # Best-d distribution
-    best_d_all = compute_delay_dist(final_cache["best_d"])
-    best_d_high = compute_delay_dist(final_cache["best_d"][regimes["High-SNR (>=15 dB)"]])
+    best_d_all = compute_delay_dist(final_cache["best_d"], max_delay=args.max_delay)
+    best_d_high = compute_delay_dist(final_cache["best_d"][regimes["High-SNR (>=15 dB)"]], max_delay=args.max_delay)
 
     # Summary table across regimes for final stage
     suite_a_regimes_summary = {}
@@ -528,8 +550,11 @@ def main() -> None:
         stats_r = compute_summary_stats(final_cache, r_mask)
         # Add CFO metrics
         err_cfo_r = cfo_err[r_mask]
+        err_cfo_s1_r = cfo_s1_err[r_mask]
         stats_r["cfo_mae"] = float(np.mean(err_cfo_r))
         stats_r["cfo_fail_rate_0001"] = float(np.mean(err_cfo_r > 0.001))
+        stats_r["cfo_s1_mae"] = float(np.mean(err_cfo_s1_r))
+        stats_r["cfo_s1_fail_rate_0001"] = float(np.mean(err_cfo_s1_r > 0.001))
         suite_a_regimes_summary[r_name] = stats_r
 
     # High-SNR Conditioned on CFO Lock
@@ -750,15 +775,24 @@ def main() -> None:
     print("\n### Suite A: Best-d Distribution")
     print("| Delay d | All-SNR % | High-SNR (>=15 dB) % |")
     print("| :---: | :---: | :---: |")
-    for d in [-2, -1, 0, 1, 2]:
+    for d in range(-args.max_delay, args.max_delay + 1):
         sign = f"{d:+d}"
-        print(f"| {sign} | {best_d_all[d]:.2f}% | {best_d_high[d]:.2f}% |")
+        print(f"| {sign} | {best_d_all.get(d, 0.0):.2f}% | {best_d_high.get(d, 0.0):.2f}% |")
+
+    print("\n### Suite A: Stage 1 CFO Fail % vs. Total CFO Fail % (Stage 1.5 Recovery Gain)")
+    print("| Regime | Stage 1 CFO Fail (|err|>0.001) | Total CFO Fail (|err|>0.001) | Stage 1.5 Absolute Gain |")
+    print("| :--- | :---: | :---: | :---: |")
+    for r_name, st in suite_a_regimes_summary.items():
+        s1_fail = st['cfo_s1_fail_rate_0001'] * 100.0
+        tot_fail = st['cfo_fail_rate_0001'] * 100.0
+        gain = s1_fail - tot_fail
+        print(f"| {r_name} | {s1_fail:.2f}% | {tot_fail:.2f}% | {gain:+.2f}% |")
 
     print("\n### Suite A: Summary Table Across SNR Regimes")
-    print("| SNR Regime | N Bursts | Linear-Avg EVM (dB) | Median EVM (dB) | Rot-Delay-Min BER | SER | Wrapped Phase Var (rad^2) | Cycle-Slip % | Slips/Burst | Windowed BER | Windowed Linear-Avg EVM (dB) | CFO MAE | CFO Fail Rate (|err|>0.001) |")
-    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    print("| SNR Regime | N Bursts | Linear-Avg EVM (dB) | Median EVM (dB) | Rot-Delay-Min BER | SER | Wrapped Phase Var (rad^2) | Cycle-Slip % | Slips/Burst | Windowed BER | Windowed Linear-Avg EVM (dB) | CFO MAE | Stage 1 CFO Fail % | Total CFO Fail Rate (|err|>0.001) |")
+    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for r_name, st in suite_a_regimes_summary.items():
-        print(f"| {r_name} | {st['n_bursts']} | {st['linear_avg_evm_db']:.2f} | {st['median_evm_db']:.2f} | {st['ber']:.4f} | {st['ser']:.4f} | {st['wrapped_phase_var']:.4f} | {st['cycle_slip_burst_pct']:.2f}% | {st['mean_slips_per_burst']:.2f} | {st['windowed_ber']:.4f} | {st['windowed_linear_avg_evm_db']:.2f} | {st['cfo_mae']:.6f} | {st['cfo_fail_rate_0001']*100:.2f}% |")
+        print(f"| {r_name} | {st['n_bursts']} | {st['linear_avg_evm_db']:.2f} | {st['median_evm_db']:.2f} | {st['ber']:.4f} | {st['ser']:.4f} | {st['wrapped_phase_var']:.4f} | {st['cycle_slip_burst_pct']:.2f}% | {st['mean_slips_per_burst']:.2f} | {st['windowed_ber']:.4f} | {st['windowed_linear_avg_evm_db']:.2f} | {st['cfo_mae']:.6f} | {st['cfo_s1_fail_rate_0001']*100:.2f}% | {st['cfo_fail_rate_0001']*100:.2f}% |")
 
     print("\n### Suite A: Stage-by-Stage Progression (High-SNR >= 15 dB)")
     print("| Stage | Linear-Avg EVM (dB) | Median EVM (dB) | Rot-Delay-Min BER | SER | Wrapped Phase Var (rad^2) | Cycle-Slip % | Slips/Burst | Windowed BER | Windowed Linear-Avg EVM (dB) |")
@@ -801,6 +835,8 @@ def main() -> None:
             "d_model": args.d_model,
             "d_gru": args.d_gru,
             "num_taps": args.num_taps,
+            "cma_steps": args.cma_steps,
+            "max_delay": args.max_delay,
             "val_file": str(val_path),
             "num_val_bursts": n_val_bursts,
         },
@@ -824,12 +860,12 @@ def main() -> None:
     # Save to Markdown
     md_path = out_dir / "ALIGNED_EVAL_REPORT.md"
     md_lines = [
-        "# Purely Mechanical Delay-Aligned Evaluation Report (PI-DBR v4)",
+        "# Purely Mechanical Delay-Aligned Evaluation Report (PI-DBR v4.1)",
         "",
-        f"**Target Model**: PI-DBR v4 (Step {step}, Stages={args.stages}, d_model={args.d_model}, d_gru={args.d_gru}, num_taps={args.num_taps})  ",
+        f"**Target Model**: PI-DBR v4.1 (Step {step}, Stages={args.stages}, d_model={args.d_model}, d_gru={args.d_gru}, num_taps={args.num_taps}, cma_steps={args.cma_steps}, max_delay={args.max_delay})  ",
         f"**Checkpoint**: `{args.checkpoint}`  ",
         f"**Date**: {time.strftime('%Y-%m-%d %H:%M:%S')}  ",
-        "**Evaluation Alignment**: Mechanical integer delay shift alignment (`d in [-2, -1, 0, 1, 2]`, `k in {0, 1, 2, 3}`), wrapped phase variance (`angle` in `[-pi, pi]`, no unwrap)  ",
+        f"**Evaluation Alignment**: Mechanical integer delay shift alignment (`d in [-{args.max_delay}..+{args.max_delay}]`, `k in {{0, 1, 2, 3}}`), wrapped phase variance (`angle` in `[-pi, pi]`, no unwrap)  ",
         "",
         "---",
         "",
@@ -838,8 +874,23 @@ def main() -> None:
         "| Delay d | All-SNR % | High-SNR (>=15 dB) % |",
         "| :---: | :---: | :---: |",
     ]
-    for d in [-2, -1, 0, 1, 2]:
-        md_lines.append(f"| {d:+d} | {best_d_all[d]:.2f}% | {best_d_high[d]:.2f}% |")
+    for d in range(-args.max_delay, args.max_delay + 1):
+        md_lines.append(f"| {d:+d} | {best_d_all.get(d, 0.0):.2f}% | {best_d_high.get(d, 0.0):.2f}% |")
+
+    md_lines.extend([
+        "",
+        "---",
+        "",
+        "## Suite A: Stage 1 CFO Fail % vs. Total CFO Fail % (Stage 1.5 Recovery Gain)",
+        "",
+        "| Regime | Stage 1 CFO Fail (|err|>0.001) | Total CFO Fail (|err|>0.001) | Stage 1.5 Absolute Gain |",
+        "| :--- | :---: | :---: | :---: |",
+    ])
+    for r_name, st in suite_a_regimes_summary.items():
+        s1_fail = st['cfo_s1_fail_rate_0001'] * 100.0
+        tot_fail = st['cfo_fail_rate_0001'] * 100.0
+        gain = s1_fail - tot_fail
+        md_lines.append(f"| **{r_name}** | {s1_fail:.2f}% | {tot_fail:.2f}% | {gain:+.2f}% |")
 
     md_lines.extend([
         "",
@@ -847,11 +898,11 @@ def main() -> None:
         "",
         "## Suite A: Summary Table Across SNR Regimes",
         "",
-        "| SNR Regime | N Bursts | Linear-Avg EVM (dB) | Median EVM (dB) | Rot-Delay-Min BER | SER | Wrapped Phase Var (rad^2) | Cycle-Slip % | Slips/Burst | Windowed BER | Windowed Linear-Avg EVM (dB) | CFO MAE | CFO Fail Rate (|err|>0.001) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| SNR Regime | N Bursts | Linear-Avg EVM (dB) | Median EVM (dB) | Rot-Delay-Min BER | SER | Wrapped Phase Var (rad^2) | Cycle-Slip % | Slips/Burst | Windowed BER | Windowed Linear-Avg EVM (dB) | CFO MAE | Stage 1 CFO Fail % | Total CFO Fail Rate (|err|>0.001) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for r_name, st in suite_a_regimes_summary.items():
-        md_lines.append(f"| **{r_name}** | {st['n_bursts']} | {st['linear_avg_evm_db']:.2f} | {st['median_evm_db']:.2f} | {st['ber']:.4f} | {st['ser']:.4f} | {st['wrapped_phase_var']:.4f} | {st['cycle_slip_burst_pct']:.2f}% | {st['mean_slips_per_burst']:.2f} | {st['windowed_ber']:.4f} | {st['windowed_linear_avg_evm_db']:.2f} | {st['cfo_mae']:.6f} | {st['cfo_fail_rate_0001']*100:.2f}% |")
+        md_lines.append(f"| **{r_name}** | {st['n_bursts']} | {st['linear_avg_evm_db']:.2f} | {st['median_evm_db']:.2f} | {st['ber']:.4f} | {st['ser']:.4f} | {st['wrapped_phase_var']:.4f} | {st['cycle_slip_burst_pct']:.2f}% | {st['mean_slips_per_burst']:.2f} | {st['windowed_ber']:.4f} | {st['windowed_linear_avg_evm_db']:.2f} | {st['cfo_mae']:.6f} | {st['cfo_s1_fail_rate_0001']*100:.2f}% | {st['cfo_fail_rate_0001']*100:.2f}% |")
 
     md_lines.extend([
         "",

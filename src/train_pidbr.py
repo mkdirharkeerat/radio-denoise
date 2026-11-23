@@ -83,6 +83,18 @@ def parse_args() -> argparse.Namespace:
         help="Number of equalizer FIR taps (default: 21).",
     )
     parser.add_argument(
+        "--cma-steps",
+        type=int,
+        default=16,
+        help="Number of CMA pre-equalizer steps (default: 16).",
+    )
+    parser.add_argument(
+        "--max-delay",
+        type=int,
+        default=4,
+        help="Maximum delay search radius for C4 alignment (default: 4).",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -141,13 +153,14 @@ def main() -> None:
     exp_name = args.experiment_name or f"pi_dbr_{mod}"
     ckpt_dir = args.checkpoint_dir or f"checkpoints/pi_dbr_{mod}"
 
-    # 1. Instantiate PIDBReceiver v4
+    # 1. Instantiate PIDBReceiver v4.1
     model = PIDBReceiver(
         num_stages=args.stages,
         d_model=args.d_model,
         d_context=64,
         d_gru=args.d_gru,
         num_taps=args.num_taps,
+        cma_steps=args.cma_steps,
         rngs=nnx.Rngs(seed),
     )
 
@@ -175,6 +188,8 @@ def main() -> None:
         d_gru=args.d_gru,
         num_taps=args.num_taps,
         fir_taps=args.num_taps,
+        cma_steps=args.cma_steps,
+        max_delay=args.max_delay,
         deep_supervision=True,
     )
 
