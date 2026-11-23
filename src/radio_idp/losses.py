@@ -291,49 +291,42 @@ def compute_ring_radius_loss(denoised_iq: jax.Array, target_radius: float = 1.0)
 # ===========================================================================
 
 
-def compute_c4_alignment_loss(
+def align_c4_and_delay(
     x_hat: jax.Array,
     x_true: jax.Array,
     max_delay: int = 2,
-) -> jax.Array:
-    """Discrete C4 rotation & integer delay symmetry-invariant loss.
-
-    Searches over delay d in [-max_delay, max_delay] and C4 rotation k in {0, 1, 2, 3}
-    (rotations = {1, j, -1, -j}) to find the minimum MSE alignment against ground-truth tx.
-    Completely eliminates symmetry collapse while preserving phase-tracking gradients.
-
-    Args:
-        x_hat: Estimated complex symbols of shape (B, L).
-        x_true: Ground truth complex symbols of shape (B, L).
-        max_delay: Maximum integer symbol delay search radius (default 2).
-
-    Returns:
-        Scalar loss averaged across batch.
-    """
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Align x_hat to x_true over integer delays and discrete C4 rotations."""
     b_size, seq_len = x_hat.shape
-    d_range = jnp.arange(-max_delay, max_delay + 1)  # 2*max_delay + 1 candidates
+    d_range = jnp.arange(-max_delay, max_delay + 1)
     rotations = jnp.array([1.0 + 0.0j, 0.0 + 1.0j, -1.0 + 0.0j, 0.0 - 1.0j], dtype=jnp.complex64)
-
-    # Valid evaluation window to compare without edge effects
     l_valid = seq_len - 2 * max_delay
     target_window = x_true[:, max_delay : max_delay + l_valid]  # (B, L')
 
     def eval_delay_candidate(d):
         start = max_delay + d
         pred_window = jax.lax.dynamic_slice_in_dim(x_hat, start, l_valid, axis=1)  # (B, L')
-        # Compute MSE across all 4 C4 rotations: (B, 4, L')
-        pred_rot = pred_window[:, None, :] * rotations[None, :, None]
-        diff_sq = jnp.abs(pred_rot - target_window[:, None, :]) ** 2  # (B, 4, L')
-        return jnp.mean(diff_sq, axis=-1)  # (B, 4)
+        pred_rot = pred_window[:, None, :] * rotations[None, :, None]  # (B, 4, L')
+        mse = jnp.mean(jnp.abs(pred_rot - target_window[:, None, :]) ** 2, axis=-1)  # (B, 4)
+        return mse, pred_rot
 
-    # Stack over delays: (2*max_delay + 1, B, 4) -> (B, 2*max_delay + 1, 4)
-    delay_losses = jax.vmap(eval_delay_candidate)(d_range)
-    delay_losses = jnp.transpose(delay_losses, (1, 0, 2))  # (B, num_delays, 4)
+    delay_losses, delay_preds = jax.vmap(eval_delay_candidate)(d_range)
+    flat_losses = jnp.transpose(delay_losses, (1, 0, 2)).reshape((b_size, -1))
+    flat_preds = jnp.transpose(delay_preds, (1, 0, 2, 3)).reshape((b_size, -1, l_valid))
+    best_idx = jax.lax.stop_gradient(jnp.argmin(flat_losses, axis=-1))
+    x_hat_aligned = flat_preds[jnp.arange(b_size), best_idx]
+    c4_loss = jnp.mean(jnp.abs(x_hat_aligned - target_window) ** 2)
+    return c4_loss, x_hat_aligned, target_window
 
-    # Flatten delay and rotation candidates: (B, num_delays * 4)
-    flat_losses = delay_losses.reshape((b_size, -1))
-    best_loss = jnp.min(flat_losses, axis=-1)  # (B,)
-    return jnp.mean(best_loss)
+
+def compute_c4_alignment_loss(
+    x_hat: jax.Array,
+    x_true: jax.Array,
+    max_delay: int = 2,
+) -> jax.Array:
+    """Discrete C4 rotation & integer delay symmetry-invariant loss."""
+    c4_loss, _, _ = align_c4_and_delay(x_hat, x_true, max_delay=max_delay)
+    return c4_loss
 
 
 def compute_continuous_alignment_loss(
@@ -442,6 +435,51 @@ def compute_huber_cfo_loss(
     small_loss = 0.5 * (err**2)
     large_loss = delta * (err - 0.5 * delta)
     return jnp.mean(jnp.where(is_small, small_loss, large_loss))
+
+
+def compute_multiscale_phase_loss(
+    x_hat_aligned: jax.Array,
+    x_true_aligned: jax.Array,
+    lags: tuple[int, ...] = (1, 4, 16, 64),
+) -> jax.Array:
+    """Compute multi-scale differential phase consistency loss across multiple lag horizons."""
+    losses = []
+    for lag in lags:
+        d_hat = x_hat_aligned[:, lag:] * jnp.conj(x_hat_aligned[:, :-lag])
+        d_true = x_true_aligned[:, lag:] * jnp.conj(x_true_aligned[:, :-lag])
+        num = d_hat.real * d_true.real + d_hat.imag * d_true.imag
+        den = jnp.sqrt((jnp.abs(d_hat) ** 2 + 1e-8) * (jnp.abs(d_true) ** 2 + 1e-8))
+        losses.append(jnp.mean(1.0 - num / den))
+    return sum(losses) / len(losses)
+
+
+def compute_aligned_symbol_phase_loss(x_hat_aligned: jax.Array, x_true_aligned: jax.Array) -> jax.Array:
+    """Compute aligned symbol-level phase cosine loss."""
+    num = x_hat_aligned.real * x_true_aligned.real + x_hat_aligned.imag * x_true_aligned.imag
+    den = jnp.sqrt((jnp.abs(x_hat_aligned) ** 2 + 1e-8) * (jnp.abs(x_true_aligned) ** 2 + 1e-8))
+    return jnp.mean(1.0 - num / den)
+
+
+def compute_cfo_spectral_ce_loss(
+    cfo_logits: jax.Array,
+    cropped_freqs: jax.Array,
+    f_cfo_true: jax.Array,
+    temperature: float = 0.1,
+    sigma_bins: float = 2.0,
+) -> jax.Array:
+    """Compute cross-entropy loss between CFO spectral logits and Gaussian-smoothed true CFO peak."""
+    df = cropped_freqs[1] - cropped_freqs[0]
+    target_f = 4.0 * f_cfo_true.reshape((-1, 1))
+    sigma = sigma_bins * df
+    target_probs = jax.nn.softmax(-0.5 * ((cropped_freqs[None, :] - target_f) / sigma) ** 2, axis=-1)
+    log_probs = jax.nn.log_softmax(cfo_logits / temperature, axis=-1)
+    return -jnp.mean(jnp.sum(target_probs * log_probs, axis=-1))
+
+
+def compute_cma_aux_loss(y_cma: jax.Array, r2: float = 1.0) -> jax.Array:
+    """Compute auxiliary CMA dispersion loss: mean((|y_cma|^2 - r2)^2)."""
+    return jnp.mean((jnp.abs(y_cma) ** 2 - r2) ** 2)
+
 
 
 

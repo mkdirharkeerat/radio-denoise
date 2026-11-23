@@ -1,10 +1,11 @@
-"""Train Physics-Inverted Differentiable Blind Receiver (PI-DBR) for radio-IDP Gen 9.
+"""Train Physics-Inverted Differentiable Blind Receiver (PI-DBR v4).
 
 Architecture:
   - Stage 0: Analytical Blind IQ Circularity Whitening (0 params)
+  - Stage 0.5: Unrolled CMA Pre-Equalizer (mitigates multipath nulls before CFO)
   - Stage 1: Differentiable Welch Multi-Order Spectral CFO Synchronizer
   - Stage 2: Implicit Blind Context Encoder (Cumulant & Quantile FiLM)
-  - Stage 3: K-Stage Unrolled Iterative FIR Equalizer + Neural Phase Smoother + Volterra TCN
+  - Stage 3: K-Stage Unrolled Iterative Widely-Linear FIR + Phasor Phase Smoother + Volterra TCN
 """
 
 import argparse
@@ -30,7 +31,7 @@ from radio_idp.models import PIDBReceiver
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train Physics-Inverted Differentiable Blind Receiver (PI-DBR)."
+        description="Train Physics-Inverted Differentiable Blind Receiver (PI-DBR v4)."
     )
     parser.add_argument(
         "--modulation",
@@ -54,14 +55,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lr",
         type=float,
-        default=3e-4,
-        help="Peak learning rate (default: 3e-4).",
+        default=1e-3,
+        help="Peak learning rate (default: 1e-3).",
     )
     parser.add_argument(
         "--stages",
         type=int,
-        default=4,
-        help="Number of unrolled iterative stages K (default: 4).",
+        default=6,
+        help="Number of unrolled iterative stages K (default: 6).",
     )
     parser.add_argument(
         "--d-model",
@@ -76,6 +77,12 @@ def parse_args() -> argparse.Namespace:
         help="Hidden dimension of BiGRU phase smoother (default: 48).",
     )
     parser.add_argument(
+        "--num-taps",
+        type=int,
+        default=21,
+        help="Number of equalizer FIR taps (default: 21).",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -84,8 +91,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--val-interval",
         type=int,
-        default=250,
-        help="Validation interval in steps (default: 250).",
+        default=1000,
+        help="Validation interval in steps (default: 1000).",
     )
     parser.add_argument(
         "--val-file",
@@ -134,13 +141,13 @@ def main() -> None:
     exp_name = args.experiment_name or f"pi_dbr_{mod}"
     ckpt_dir = args.checkpoint_dir or f"checkpoints/pi_dbr_{mod}"
 
-    # 1. Instantiate PIDBReceiver
+    # 1. Instantiate PIDBReceiver v4
     model = PIDBReceiver(
         num_stages=args.stages,
         d_model=args.d_model,
         d_context=64,
         d_gru=args.d_gru,
-        fir_taps=15,
+        num_taps=args.num_taps,
         rngs=nnx.Rngs(seed),
     )
 
@@ -166,10 +173,8 @@ def main() -> None:
         d_model=args.d_model,
         d_context=64,
         d_gru=args.d_gru,
-        lambda_c4=1.0,
-        lambda_cfo=10.0,
-        lambda_diff_phase=0.25,
-        lambda_si_snr=0.01,
+        num_taps=args.num_taps,
+        fir_taps=args.num_taps,
         deep_supervision=True,
     )
 

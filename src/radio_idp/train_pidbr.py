@@ -1,10 +1,10 @@
-"""Training and Evaluation Engine for Physics-Inverted Differentiable Blind Receiver (PI-DBR).
+"""Training and Evaluation Engine for Physics-Inverted Differentiable Blind Receiver (PI-DBR v4).
 
 Features:
   1. Symmetry-Invariant Supervised Training (consumes batch.tx with C4 alignment loss).
-  2. Auxiliary Huber supervision for Stage 1 Welch CFO Synchronizer against true CFO.
+  2. Auxiliary Huber + Spectral Cross-Entropy supervision for Stage 1 Welch CFO Synchronizer against true CFO.
   3. Multi-Stage Deep Supervision across all K unrolled equalizer & phase smoother blocks.
-  4. Scale-Invariant SNR (SI-SNR) and Differential Phase Coherence regularizers.
+  4. Multi-Scale Phase Loss, Aligned Symbol Phase Loss, SI-SNR, and CMA dispersion regularizers.
   5. 100% blind inference at deployment time (no pilots, no modulation labels required).
 """
 
@@ -29,10 +29,13 @@ from radio_idp.dataset import (
     sample_parameters_sobol,
 )
 from radio_idp.losses import (
+    align_c4_and_delay,
+    compute_aligned_symbol_phase_loss,
     compute_c4_alignment_loss,
-    compute_differential_phase_loss,
+    compute_cfo_spectral_ce_loss,
+    compute_cma_aux_loss,
     compute_huber_cfo_loss,
-    compute_phase_coherence_loss,
+    compute_multiscale_phase_loss,
     compute_si_snr_loss,
 )
 from radio_idp.models import PIDBReceiver
@@ -55,7 +58,6 @@ from radio_idp.utils.metrics import (
     compute_rotated_demapping_metrics,
     compute_ser,
     compute_sinr_db,
-    compute_slicing_distances,
     compute_snr_stratified_metrics,
     demap_symbols,
     generate_constellation_figure,
@@ -66,38 +68,35 @@ from radio_idp.utils.metrics import (
 
 @dataclass
 class PIDBRTrainConfig:
-    """Hyperparameters and configuration for PI-DBR training."""
+    """Hyperparameters and configuration for PI-DBR v4 training."""
 
     num_steps: int = 50_000
     batch_size: int = 32
     sample_len: int = 1024
-    learning_rate: float = 2e-4
+    learning_rate: float = 1e-3
     weight_decay: float = 1e-4
     warmup_steps: int = 1500
-    val_interval: int = 250
+    val_interval: int = 1000
     val_bursts: int = 1024
-    val_file: str = "data/validation/val_sobol_16qam_32k.nc"
+    val_file: str = "data/validation/val_sobol_qpsk_32k.nc"
     modulation: str = "auto"
     checkpoint_dir: str = "checkpoints/pi_dbr"
     log_dir: str = "runs"
     aim_repo: str = "."
-    experiment_name: str = "pi_dbr_gen9"
+    experiment_name: str = "v4_cma_wlfir_phasor_6stages"
     seed: int = 42
     sobol_points: int = 2**18
     resume_from: str | None = None
 
     # Architecture Hyperparameters
-    num_stages: int = 4
+    num_stages: int = 6
     d_model: int = 128
     d_context: int = 64
     d_gru: int = 48
-    fir_taps: int = 15
+    num_taps: int = 21
+    fir_taps: int = 21
 
     # Loss Hyperparameters
-    lambda_c4: float = 1.0
-    lambda_cfo: float = 10.0
-    lambda_diff_phase: float = 0.25
-    lambda_si_snr: float = 0.01
     deep_supervision: bool = True
 
 
@@ -116,7 +115,7 @@ def evaluate_pidbr(
     constellation = jnp.array(val_data["constellation"]) if "constellation" in val_data else None
 
     if constellation is None:
-        constellation = get_qam_constellation(num_bits=4)
+        constellation = get_qpsk_constellation()
 
     num_samples = len(rx_full)
     all_denoised = []
@@ -155,6 +154,7 @@ def evaluate_pidbr(
         "evm_db": evm_db_val,
         "evm_percent": evm_pct,
         "sinr_db": sinr_db_val,
+        "evm_db_median": float(np.median(burst_evm_db_arr)),
     }
 
     # Normalized Complex Correlation: |<x_hat, x>| / (||x_hat|| ||x||)
@@ -164,12 +164,14 @@ def evaluate_pidbr(
     corr_coeff = cross_corr / (norm_xhat * norm_tx + 1e-8)
     metrics["normalized_correlation"] = float(np.mean(corr_coeff))
 
-    # Phase Drift and Variance
+    # Phase Drift, Variance, and CFO Outlier Audit
     cfo_err = np.zeros(len(rx_denoised_all), dtype=np.float32)
     if theta_true is not None:
         cfo_err = np.abs(f_cfo_hat_all.squeeze() - theta_true[:, 1])
         cfo_rmse = np.sqrt(np.mean((f_cfo_hat_all.squeeze() - theta_true[:, 1]) ** 2))
         metrics["cfo_rmse"] = float(cfo_rmse)
+        metrics["cfo_mae"] = float(np.mean(cfo_err))
+        metrics["cfo_fail_rate_0001"] = float(np.mean(cfo_err > 0.001))
 
     phase_metrics = compute_phase_drift_and_variance(tx_all, rx_denoised_all, cfo_err)
     metrics.update(phase_metrics)
@@ -196,12 +198,14 @@ def evaluate_pidbr(
         )
         burst_ber_list = burst_ber_arr.tolist()
 
-        # Rotated constellation minimum BER (resolves global 4-fold ambiguity)
+        # Rotated constellation minimum BER (resolves global 4-fold ambiguity, d=0)
         rotated_dict = compute_rotated_demapping_metrics(
             rx_denoised_all, labels_all, constellation, num_bits=num_bits
         )
         metrics.update(rotated_dict)
-        metrics["ber_rot_min"] = float(rotated_dict.get("blind/demapped_ber_rotated_min", raw_ber))
+        ber_rot_min_d0 = float(rotated_dict.get("blind/demapped_ber_rotated_min", raw_ber))
+        metrics["ber_rot_min"] = ber_rot_min_d0
+        metrics["ber_rot_min_d0"] = ber_rot_min_d0
         metrics["ser_rot_min"] = float(rotated_dict.get("blind/demapped_ser_rotated_min", metrics["ser"]))
         metrics["best_rotation_deg"] = float(rotated_dict.get("blind/best_rotation_deg", 0.0))
 
@@ -210,6 +214,39 @@ def evaluate_pidbr(
         phasor_align = np.exp(-1j * np.deg2rad(best_rot_deg))
         rx_rot_aligned = rx_denoised_all * phasor_align
         metrics["evm_db_rot_aligned"] = float(compute_evm_db(jnp.array(tx_all), jnp.array(rx_rot_aligned)))
+
+        # True linear-averaged EVM: 10 * log10(mean(mse) / mean(ref_pow))
+        mse_err = np.mean(np.abs(rx_rot_aligned - tx_all) ** 2)
+        ref_pow = np.mean(np.abs(tx_all) ** 2)
+        metrics["evm_db_linear_avg"] = float(10.0 * np.log10(max(mse_err / max(ref_pow, 1e-12), 1e-12)))
+
+        # True phase variance of rotated trajectory: mean(var(angle(z_rot * conj(tx)), axis=-1))
+        phase_err_traj = np.unwrap(np.angle(rx_rot_aligned * np.conj(tx_all)), axis=-1)
+        metrics["true_phase_var"] = float(np.mean(np.var(phase_err_traj, axis=-1)))
+
+        # Rot-Delay-Min BER: searching d in [-2..2] + k in {0..3} on valid window L - 4
+        max_delay = 2
+        seq_len = rx_denoised_all.shape[-1]
+        l_valid = seq_len - 2 * max_delay
+        target_labels = labels_all[:, max_delay : max_delay + l_valid]
+        true_bits = np.stack([(target_labels >> b) & 1 for b in reversed(range(num_bits))], axis=-1)
+        rotations = np.array([1.0 + 0j, 0.0 + 1j, -1.0 + 0j, 0.0 - 1j], dtype=np.complex64)
+        delays = np.arange(-max_delay, max_delay + 1)
+
+        all_cand_bers = []
+        for d in delays:
+            start = max_delay + d
+            pred_win = rx_denoised_all[:, start : start + l_valid]
+            for rot in rotations:
+                pred_rot = pred_win * rot
+                diff = pred_rot[..., None] - np.array(constellation)[None, None, :]
+                cand_labels = np.argmin(np.abs(diff) ** 2, axis=-1)
+                pred_bits = np.stack([(cand_labels >> b) & 1 for b in reversed(range(num_bits))], axis=-1)
+                ber_cand = np.mean(pred_bits != true_bits, axis=(-1, -2))
+                all_cand_bers.append(ber_cand)
+
+        min_ber_per_burst = np.min(np.stack(all_cand_bers, axis=0), axis=0)
+        metrics["ber_rot_delay_min"] = float(np.mean(min_ber_per_burst))
 
     # 3. Computational Profiling
     profile_dict = compute_computational_profile(
@@ -246,7 +283,7 @@ def evaluate_pidbr(
             tx=tx_all[0],
             rx_hat=rx_denoised_all[0],
             constellation=constellation,
-            title_suffix=f"(Step {step} - PI-DBR)",
+            title_suffix=f"(Step {step} - PI-DBR v4)",
         )
         logger.log_figure("constellation_recovery", fig_const, step=step, prefix="val")
 
@@ -263,7 +300,7 @@ def train_pidbr(
     model: PIDBReceiver,
     config: PIDBRTrainConfig | None = None,
 ) -> dict[str, Any]:
-    """Train Physics-Inverted Differentiable Blind Receiver."""
+    """Train Physics-Inverted Differentiable Blind Receiver v4."""
     if config is None:
         config = PIDBRTrainConfig()
 
@@ -314,7 +351,7 @@ def train_pidbr(
         peak_value=config.learning_rate,
         warmup_steps=warmup,
         decay_steps=decay_steps,
-        end_value=1e-6,
+        end_value=1e-5,
     )
 
     opt_transform = optax.chain(
@@ -331,7 +368,7 @@ def train_pidbr(
         if "constellation" in val_data:
             constellation = jnp.array(val_data["constellation"])
         else:
-            constellation = get_qam_constellation(num_bits=4)
+            constellation = get_qpsk_constellation()
     elif mod in ("qpsk", "4qam"):
         constellation = get_qpsk_constellation()
     elif mod == "16apsk":
@@ -378,45 +415,59 @@ def train_pidbr(
                 out = m_local(rx_full)
                 x_hat = out["x_hat"]
                 f_cfo_hat = out["f_cfo_hat"]
+                cfo_logits = out["cfo_logits"]
+                y_cma = out["y_cma"]
                 intermediates = out["intermediate"]
 
-                # 1. Symmetry-Invariant C4 Alignment Loss on Final Output
-                l_c4_final = compute_c4_alignment_loss(x_hat, tx)
+                # 1. Symmetry-Invariant C4 & Delay Alignment Loss on Final Output
+                l_c4_final, x_hat_a, x_true_a = align_c4_and_delay(x_hat, tx, max_delay=2)
 
                 # 2. Multi-Stage Deep Supervision across K unrolled blocks
                 num_st = len(intermediates)
-                l_deep = jnp.array(0.0, dtype=jnp.float32)
+                l_c4_deep = jnp.array(0.0, dtype=jnp.float32)
                 if config.deep_supervision and num_st > 1:
                     for k_idx, z_k in enumerate(intermediates[:-1]):
                         weight = float(k_idx + 1) / float(num_st)
-                        l_deep = l_deep + weight * compute_c4_alignment_loss(z_k, tx)
+                        l_c4_deep = l_c4_deep + weight * compute_c4_alignment_loss(z_k, tx, max_delay=2)
 
-                # 3. Auxiliary Huber Loss on Stage 1 CFO Estimation
-                l_cfo = compute_huber_cfo_loss(f_cfo_hat, cfo_true)
-
-                # 4. Phase Tracking Consistency Losses
-                l_diff_phase = compute_differential_phase_loss(x_hat, tx)
-
-                # 5. Scale-Invariant Signal-to-Noise Ratio Loss
-                l_si_snr = compute_si_snr_loss(x_hat, tx)
-
-                total_loss = (
-                    config.lambda_c4 * (l_c4_final + 0.5 * l_deep)
-                    + config.lambda_cfo * l_cfo
-                    + config.lambda_diff_phase * l_diff_phase
-                    + config.lambda_si_snr * l_si_snr
+                # 3. Auxiliary Huber and Cross-Entropy on Stage 1 CFO
+                l_cfo_huber = compute_huber_cfo_loss(f_cfo_hat, cfo_true, delta=0.001)
+                l_cfo_ce = compute_cfo_spectral_ce_loss(
+                    cfo_logits,
+                    m_local.cfo_sync.cropped_freqs,
+                    cfo_true,
+                    temperature=m_local.cfo_sync.temperature,
+                    sigma_bins=2.0,
                 )
 
-                return total_loss, (l_c4_final, l_deep, l_cfo, l_diff_phase, l_si_snr)
+                # 4. Phase Tracking Losses
+                l_ms_phase = compute_multiscale_phase_loss(x_hat_a, x_true_a, lags=(1, 4, 16, 64))
+                l_sym_phase = compute_aligned_symbol_phase_loss(x_hat_a, x_true_a)
+
+                # 5. SI-SNR and CMA Aux Losses
+                l_si_snr = compute_si_snr_loss(x_hat_a, x_true_a)
+                l_cma_aux = compute_cma_aux_loss(y_cma, r2=1.0)
+
+                total_loss = (
+                    1.0 * (l_c4_final + 0.5 * l_c4_deep)
+                    + 1.0 * l_cfo_ce
+                    + 15.0 * l_cfo_huber
+                    + 0.35 * l_ms_phase
+                    + 0.20 * l_sym_phase
+                    + 0.02 * l_si_snr
+                    + 0.15 * l_cma_aux
+                )
+
+                return total_loss, (l_c4_final, l_c4_deep, l_cfo_ce, l_cfo_huber, l_ms_phase, l_sym_phase, l_si_snr, l_cma_aux)
 
             (
                 loss,
-                (l_c4, l_deep, l_cfo, l_diff_p, l_si),
+                (l_c4, l_deep, l_ce, l_huber, l_ms_p, l_sym_p, l_si, l_cma),
             ), grads = nnx.value_and_grad(loss_fn, has_aux=True)(m)
             opt.update(m, grads)
 
             _, new_state = nnx.split((m, opt))
-            metrics_tuple = (loss, l_c4, l_deep, l_cfo, l_diff_p, l_si)
+            metrics_tuple = (loss, l_c4, l_deep, l_ce, l_huber, l_ms_p, l_sym_p, l_si, l_cma)
             return (new_state, k_idx_new, cur_step + 1), metrics_tuple
 
         chunk_size = 50
@@ -429,30 +480,35 @@ def train_pidbr(
 
     best_evm_db = float("inf")
     best_ber_rot = 1.0
+    best_checkpoint_path = ""
+    best_step = 0
     key_train = jax.random.key(config.seed)
     key_idx = jax.random.key(config.seed + 1)
 
     print("=" * 65)
-    print("Beginning Training: Physics-Inverted Differentiable Blind Receiver (PI-DBR)")
-    print(f"Modulation: {mod.upper()} | Stages: {config.num_stages} | Batch: {config.batch_size}")
+    print("Beginning Training: Physics-Inverted Differentiable Blind Receiver (PI-DBR v4)")
+    print(f"Modulation: {mod.upper()} | Stages: {config.num_stages} | Taps: {config.num_taps} | Batch: {config.batch_size}")
     print(f"Aim: {config.experiment_name} | Checkpoints: {ckpt_dir}")
     print("=" * 65)
 
-    pbar = tqdm(total=config.num_steps, initial=start_step, desc="PI-DBR Training", unit="step")
+    pbar = tqdm(total=config.num_steps, initial=start_step, desc="PI-DBR v4 Training", unit="step")
     cur_step = start_step
+
+    t_train_start = time.perf_counter()
 
     while cur_step < config.num_steps:
         key_train, key_chunk = jax.random.split(key_train)
         state, key_idx, cur_step, avg_losses = train_chunk(state, key_chunk, key_idx, cur_step)
-        loss, l_c4, l_deep, l_cfo, l_diff_p, l_si = [float(x) for x in avg_losses]
+        loss, l_c4, l_deep, l_ce, l_huber, l_ms_p, l_sym_p, l_si, l_cma = [float(x) for x in avg_losses]
 
         pbar.update(50)
         pbar.set_postfix(
             loss=f"{loss:.4f}",
             c4=f"{l_c4:.4f}",
-            cfo=f"{l_cfo:.5f}",
-            phase=f"{l_diff_p:.4f}",
-            si=f"{l_si:.2f}",
+            ce=f"{l_ce:.4f}",
+            cfo_h=f"{l_huber:.5f}",
+            ms_p=f"{l_ms_p:.4f}",
+            cma=f"{l_cma:.4f}",
         )
 
         logger.log_metrics(
@@ -461,15 +517,18 @@ def train_pidbr(
                 "train/loss": loss,
                 "train/loss_c4": l_c4,
                 "train/loss_deep": l_deep,
-                "train/loss_cfo": l_cfo,
-                "train/loss_diff_phase": l_diff_p,
+                "train/loss_cfo_ce": l_ce,
+                "train/loss_cfo_huber": l_huber,
+                "train/loss_ms_phase": l_ms_p,
+                "train/loss_sym_phase": l_sym_p,
                 "train/loss_si_snr": l_si,
+                "train/loss_cma_aux": l_cma,
                 "train/learning_rate": float(lr_schedule(cur_step)),
             },
         )
 
         # Validation Step
-        if cur_step % config.val_interval < 5 or cur_step >= config.num_steps:
+        if cur_step % config.val_interval < 50 or cur_step >= config.num_steps:
             m_eval, _ = nnx.merge(graphdef, state)
             val_metrics = evaluate_pidbr(
                 model=m_eval,
@@ -486,32 +545,50 @@ def train_pidbr(
             )
 
             val_evm = val_metrics.get("evm_db_rot_aligned", val_metrics.get("evm_db", float("inf")))
-            val_ber_rot = val_metrics.get("ber_rot_min", val_metrics.get("ber", 1.0))
-            val_corr = val_metrics.get("normalized_correlation", 0.0)
+            val_evm_lin = val_metrics.get("evm_db_linear_avg", val_evm)
+            val_ber_d0 = val_metrics.get("ber_rot_min_d0", val_metrics.get("ber_rot_min", 1.0))
+            val_ber_d = val_metrics.get("ber_rot_delay_min", val_ber_d0)
+            val_cfo_fail = val_metrics.get("cfo_fail_rate_0001", 1.0)
 
             tqdm.write(
-                f"[Step {cur_step:6d}] Rot-EVM: {val_evm:6.2f} dB | "
-                f"Rot-Min BER: {val_ber_rot:.4f} | Corr: {val_corr:.4f}"
+                f"[Step {cur_step:6d}] Lin-EVM: {val_evm_lin:6.2f} dB | "
+                f"Rot-Min BER (d=0): {val_ber_d0:.4f} | Rot-Delay BER: {val_ber_d:.4f} | "
+                f"CFO Fail: {val_cfo_fail*100:.1f}%"
             )
 
-            if val_evm < best_evm_db or val_ber_rot < best_ber_rot:
-                if val_evm < best_evm_db:
-                    best_evm_db = val_evm
-                if val_ber_rot < best_ber_rot:
-                    best_ber_rot = val_ber_rot
+            # Save checkpoint if new best EVM or BER
+            if val_evm_lin < best_evm_db or val_ber_d < best_ber_rot:
+                if val_evm_lin < best_evm_db:
+                    best_evm_db = val_evm_lin
+                if val_ber_d < best_ber_rot:
+                    best_ber_rot = val_ber_d
+                best_step = cur_step
                 checkpoint_mgr.save(
                     step=cur_step,
                     model=m_eval,
-                    extra_metadata={"best_evm_db": best_evm_db, "best_ber_rot": best_ber_rot},
+                    extra_metadata={
+                        "best_evm_db": best_evm_db,
+                        "best_ber_rot": best_ber_rot,
+                        "best_step": best_step,
+                    },
                 )
-                tqdm.write(f"--> Saved new BEST checkpoint (EVM: {best_evm_db:.2f} dB, BER: {best_ber_rot:.4f})")
+                best_checkpoint_path = str(ckpt_dir / str(cur_step))
+                tqdm.write(f"--> Saved new BEST checkpoint (Lin-EVM: {best_evm_db:.2f} dB, BER: {best_ber_rot:.4f}) at {best_checkpoint_path}")
 
+    total_train_time = time.perf_counter() - t_train_start
     pbar.close()
     checkpoint_mgr.wait_until_finished()
     logger.close()
 
+    total_steps_done = cur_step - start_step
+    speed_steps_s = total_steps_done / max(total_train_time, 1e-6)
+
     return {
         "best_evm_db": best_evm_db,
         "best_ber_rot": best_ber_rot,
+        "best_step": best_step,
+        "best_checkpoint_path": best_checkpoint_path,
         "run_dir": str(logger.run_dir),
+        "total_runtime_s": total_train_time,
+        "speed_steps_s": speed_steps_s,
     }

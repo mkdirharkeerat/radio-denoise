@@ -1,17 +1,52 @@
-"""Physics-Inverted Differentiable Blind Receiver (PI-DBR).
+"""Physics-Inverted Differentiable Blind Receiver (PI-DBR v4).
 
 Stage 0: Analytical Blind IQ Whitening (0 params, closed-form covariance whitening).
+Stage 0.5: Unrolled CMA Pre-Equalizer (mitigates multipath nulls before CFO).
 Stage 1: Differentiable Welch Multi-Order Spectral CFO Synchronizer (soft-argmax).
 Stage 2: Implicit Blind Context Encoder (Modulation-Agnostic Cumulant/Quantile FiLM).
-Stage 3: K-Stage Unrolled Full-Bandwidth Complex Equalizer & Neural Phase Smoother:
-  - 3A: Dynamic Full-Bandwidth Complex FIR Multipath Equalizer (w_k in C^15)
-  - 3B: Bidirectional SSM / BiGRU Neural Phase Smoother (Wiener PN + resCFO derotation)
+Stage 3: K-Stage Unrolled Iterative Widely-Linear FIR + Phasor Phase Smoother + Volterra TCN:
+  - 3A: Dynamic Full-Bandwidth Widely-Linear Complex FIR Multipath Equalizer (w_lin, w_conj)
+  - 3B: Bidirectional SSM Associative Phasor Phase Smoother (branch-cut-free 2D unit circle)
   - 3C: Odd-order Volterra Complex TCN Residual (unclamped Rapp HPA + AWGN cleanup)
 """
 
+from typing import Any
 import jax
 import jax.numpy as jnp
 from flax import nnx
+
+
+# ===========================================================================
+# MODULE-LEVEL LINEAR CONVOLUTION & CMA GRADIENT HELPERS
+# ===========================================================================
+
+
+def complex_linear_conv1d(z: jax.Array, w: jax.Array) -> jax.Array:
+    """Exact linear 1D complex convolution center-sliced back to (B, L)."""
+    seq_len = z.shape[-1]
+    num_taps = w.shape[-1]
+    center_idx = num_taps // 2
+    n_fft = 1 << (seq_len + num_taps - 2).bit_length()
+    Z = jnp.fft.fft(z, n=n_fft, axis=-1)
+    W = jnp.fft.fft(w, n=n_fft, axis=-1)
+    conv_full = jnp.fft.ifft(Z * W, axis=-1)
+    return conv_full[:, center_idx : center_idx + seq_len]
+
+
+def compute_cma_gradient(
+    y: jax.Array, z: jax.Array, num_taps: int, r2: jax.Array | float = 1.0
+) -> jax.Array:
+    """Exact Wirtinger gradient of 0.25 * mean((|z|^2 - r2)^2) w.r.t. w = u + jv -> df/du + j df/dv."""
+    seq_len = y.shape[-1]
+    c = num_taps // 2
+    err = z * (jnp.abs(z) ** 2 - r2)  # (B, L)
+    y_pad = jnp.pad(y, ((0, 0), (c, c)))  # (B, L + 2*c)
+
+    def tap_grad(m):
+        y_shifted = jax.lax.dynamic_slice_in_dim(y_pad, 2 * c - m, seq_len, axis=1)
+        return jnp.mean(err * jnp.conj(y_shifted), axis=-1)  # (B,)
+
+    return jax.vmap(tap_grad)(jnp.arange(num_taps)).T  # (B, num_taps)
 
 
 # ===========================================================================
@@ -79,6 +114,53 @@ def iq_circularity_whitening(
 
 
 # ===========================================================================
+# STAGE 0.5: Unrolled CMA Pre-Equalizer (Runs BEFORE Stage 1 CFO)
+# ===========================================================================
+
+
+class UnrolledCMAPreEqualizer(nnx.Module):
+    """Unrolled Constant Modulus Algorithm (CMA) blind pre-equalizer.
+
+    Mitigates multipath nulls before Stage 1 spectral CFO synchronization.
+    """
+
+    def __init__(
+        self,
+        num_taps: int = 15,
+        num_steps: int = 6,
+        rngs: nnx.Rngs | None = None,
+    ):
+        super().__init__()
+        self.num_taps = num_taps
+        self.center_idx = num_taps // 2
+        self.num_steps = num_steps
+        self.mu_logit = nnx.Param(jnp.full((num_steps,), -0.85, dtype=jnp.float32))
+        self.reg_logit = nnx.Param(jnp.full((num_steps,), -2.2, dtype=jnp.float32))
+        self.r2_param = nnx.Param(jnp.ones((num_steps,), dtype=jnp.float32))
+
+    def __call__(self, y_w: jax.Array) -> tuple[jax.Array, jax.Array]:
+        b_size = y_w.shape[0]
+        w_id = jnp.zeros((b_size, self.num_taps), dtype=jnp.complex64).at[:, self.center_idx].set(1.0 + 0.0j)
+        w = w_id
+        for t in range(self.num_steps):
+            z = complex_linear_conv1d(y_w, w)
+            r2_t = jnp.clip(self.r2_param[...][t], 0.5, 2.5)
+            grad_w = compute_cma_gradient(y_w, z, self.num_taps, r2=r2_t)
+            grad_norm = jnp.sqrt(jnp.sum(jnp.abs(grad_w) ** 2, axis=-1, keepdims=True) + 1e-6)
+            step_dir = grad_w / jnp.maximum(grad_norm, 1.0)
+            mu_t = 0.5 * jax.nn.sigmoid(self.mu_logit[...][t])
+            reg_t = 0.1 * jax.nn.sigmoid(self.reg_logit[...][t])
+            w = w - mu_t * step_dir - reg_t * (w - w_id)
+            w_norm = jnp.sqrt(jnp.sum(jnp.abs(w) ** 2, axis=-1, keepdims=True) + 1e-6)
+            w = w * jnp.minimum(1.0, 4.0 / w_norm)
+
+        y_cma = complex_linear_conv1d(y_w, w)
+        p = jnp.mean(jnp.abs(y_cma) ** 2, axis=-1, keepdims=True) + 1e-8
+        y_cma = y_cma / jnp.sqrt(p)
+        return y_cma, w
+
+
+# ===========================================================================
 # STAGE 1: Differentiable Welch Multi-Order Spectral CFO Synchronizer
 # ===========================================================================
 
@@ -86,30 +168,32 @@ def iq_circularity_whitening(
 class WelchCFOSynchronizer(nnx.Module):
     """Differentiable segmented Welch periodogram CFO estimator.
 
-    Computes incoherent Welch spectra of y^2 (2nd power) and y^4 (4th power),
-    survives 0.05 rad/sym Wiener phase noise, and resolves CFO via 1D ConvNet soft-argmax.
+    Computes incoherent Welch spectra of y^2 and y^4 across raw and CMA signals,
+    and resolves CFO via 1D ConvNet soft-argmax with exact stop-gradient on derotation.
     """
 
     def __init__(
         self,
-        window_size: int = 128,
-        hop_size: int = 64,
-        n_fft: int = 1024,
+        n_fft: int = 2048,
         f_max: float = 0.35,
+        temperature: float = 0.1,
         rngs: nnx.Rngs | None = None,
     ):
         super().__init__()
         if rngs is None:
             rngs = nnx.Rngs(0)
-        self.window_size = window_size
-        self.hop_size = hop_size
         self.n_fft = n_fft
         self.f_max = f_max
+        self.temperature = temperature
 
-        # Hann window
-        n_grid = jnp.arange(window_size, dtype=jnp.float32)
-        hann = 0.5 - 0.5 * jnp.cos(2.0 * jnp.pi * n_grid / (window_size - 1))
-        self.hann_window = hann / jnp.sqrt(jnp.sum(hann**2))
+        # Precompute two normalized Hann windows
+        n_grid128 = jnp.arange(128, dtype=jnp.float32)
+        hann128 = 0.5 - 0.5 * jnp.cos(2.0 * jnp.pi * n_grid128 / (128 - 1))
+        self.hann_128 = hann128 / jnp.sqrt(jnp.sum(hann128**2))
+
+        n_grid64 = jnp.arange(64, dtype=jnp.float32)
+        hann64 = 0.5 - 0.5 * jnp.cos(2.0 * jnp.pi * n_grid64 / (64 - 1))
+        self.hann_64 = hann64 / jnp.sqrt(jnp.sum(hann64**2))
 
         # Frequency bin grid for cropped spectral range [-f_max, f_max]
         freqs_full = jnp.fft.fftshift(jnp.fft.fftfreq(n_fft))
@@ -119,77 +203,66 @@ class WelchCFOSynchronizer(nnx.Module):
         n_crop = len(self.cropped_freqs)
 
         # 1D Spectral ConvNet for robust peak localization under multipath & noise
-        self.conv1 = nnx.Conv(2, 32, kernel_size=(7,), padding="SAME", rngs=rngs)
+        self.conv1 = nnx.Conv(6, 32, kernel_size=(7,), padding="SAME", rngs=rngs)
         self.conv2 = nnx.Conv(32, 32, kernel_size=(5,), padding="SAME", rngs=rngs)
         self.conv3 = nnx.Conv(32, 16, kernel_size=(5,), padding="SAME", rngs=rngs)
         self.conv4 = nnx.Conv(16, 1, kernel_size=(3,), padding="SAME", rngs=rngs)
 
-    def compute_welch_spectrum(self, x: jax.Array) -> jax.Array:
-        """Compute windowed Welch periodogram across overlapping segments."""
+    def compute_welch_log_spectrum(
+        self,
+        x: jax.Array,
+        window_size: int,
+        hop_size: int,
+        hann_window: jax.Array,
+    ) -> jax.Array:
         b_size, seq_len = x.shape
-        num_windows = (seq_len - self.window_size) // self.hop_size + 1
+        num_windows = (seq_len - window_size) // hop_size + 1
 
         def slice_window(i):
-            start = i * self.hop_size
-            segment = jax.lax.dynamic_slice_in_dim(x, start, self.window_size, axis=1)
-            windowed = segment * self.hann_window[None, :]
+            start = i * hop_size
+            segment = jax.lax.dynamic_slice_in_dim(x, start, window_size, axis=1)
+            windowed = segment * hann_window[None, :]
             spec = jnp.fft.fftshift(jnp.fft.fft(windowed, n=self.n_fft, axis=-1), axes=-1)
             return jnp.abs(spec) ** 2
 
-        # (num_windows, B, n_fft) -> average across windows -> (B, n_fft)
         specs = jax.vmap(slice_window)(jnp.arange(num_windows))
-        psd = jnp.mean(specs, axis=0)
-        # Normalize peak to 1.0 per burst
-        peak = jnp.max(psd, axis=-1, keepdims=True) + 1e-8
-        return psd / peak
+        psd = jnp.mean(specs, axis=0)  # (B, n_fft)
+        med = jnp.median(psd, axis=-1, keepdims=True) + 1e-8
+        log_psd = jnp.log1p(10.0 * psd / med)
+        return log_psd / (jnp.max(log_psd, axis=-1, keepdims=True) + 1e-8)
 
-    def __call__(self, y: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Estimate normalized CFO and derotate received signal.
+    def __call__(
+        self, y_w: jax.Array, y_cma: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        b_size, seq_len = y_w.shape
 
-        Args:
-            y: Complex burst of shape (B, L).
+        psd4_cma_128 = self.compute_welch_log_spectrum(y_cma**4, 128, 64, self.hann_128)[:, self.crop_indices]
+        psd4_cma_64 = self.compute_welch_log_spectrum(y_cma**4, 64, 32, self.hann_64)[:, self.crop_indices]
+        psd2_cma_128 = self.compute_welch_log_spectrum(y_cma**2, 128, 64, self.hann_128)[:, self.crop_indices]
+        psd4_raw_128 = self.compute_welch_log_spectrum(y_w**4, 128, 64, self.hann_128)[:, self.crop_indices]
+        psd4_raw_64 = self.compute_welch_log_spectrum(y_w**4, 64, 32, self.hann_64)[:, self.crop_indices]
+        psd2_raw_128 = self.compute_welch_log_spectrum(y_w**2, 128, 64, self.hann_128)[:, self.crop_indices]
 
-        Returns:
-            Tuple of:
-              y_derot: CFO-derotated complex burst of shape (B, L)
-              f_cfo_hat: Estimated normalized carrier frequency of shape (B, 1)
-        """
-        b_size, seq_len = y.shape
+        spec_feats = jnp.stack(
+            [psd4_cma_128, psd4_cma_64, psd2_cma_128, psd4_raw_128, psd4_raw_64, psd2_raw_128],
+            axis=-1,
+        )
 
-        # Multi-order non-linearities: y^2 (2nd) and y^4 (4th)
-        y2 = y**2
-        y4 = y**4
-
-        psd2 = self.compute_welch_spectrum(y2)  # (B, n_fft)
-        psd4 = self.compute_welch_spectrum(y4)  # (B, n_fft)
-
-        # Crop to operational range [-f_max, f_max]
-        crop_psd2 = psd2[:, self.crop_indices]  # (B, n_crop)
-        crop_psd4 = psd4[:, self.crop_indices]  # (B, n_crop)
-
-        # Stack into 2-channel 1D spectral tensor: (B, n_crop, 2)
-        spec_feats = jnp.stack([crop_psd2, crop_psd4], axis=-1)
-
-        # 1D Spectral CNN
         h = jax.nn.gelu(self.conv1(spec_feats))
         h = jax.nn.gelu(self.conv2(h))
         h = jax.nn.gelu(self.conv3(h))
         logits = self.conv4(h).squeeze(-1)  # (B, n_crop)
 
-        # Soft-argmax with temperature scaling for differentiable peak interpolation
-        temperature = 0.05
-        probs = jax.nn.softmax(logits / temperature, axis=-1)  # (B, n_crop)
-        f_4th_peak = jnp.sum(probs * self.cropped_freqs[None, :], axis=-1, keepdims=True)  # (B, 1)
-
-        # 4th-power frequency peak is at 4 * f_cfo
+        probs = jax.nn.softmax(logits / self.temperature, axis=-1)
+        f_4th_peak = jnp.sum(probs * self.cropped_freqs[None, :], axis=-1, keepdims=True)
         f_cfo_hat = f_4th_peak / 4.0
 
-        # Exact phase derotation: exp(-j * 2*pi * f_cfo * n)
-        n_grid = jnp.arange(seq_len, dtype=jnp.float32)[None, :]  # (1, L)
-        phase_cfo = 2.0 * jnp.pi * f_cfo_hat * n_grid  # (B, L)
-        y_derot = y * jnp.exp(-1j * phase_cfo)
+        f_cfo_derot = jax.lax.stop_gradient(f_cfo_hat)
+        n_grid = jnp.arange(seq_len, dtype=jnp.float32)[None, :]
+        phase_cfo = 2.0 * jnp.pi * f_cfo_derot * n_grid
+        y_derot = y_cma * jnp.exp(-1j * phase_cfo)
 
-        return y_derot, f_cfo_hat
+        return y_derot, f_cfo_hat, logits
 
 
 # ===========================================================================
@@ -280,7 +353,7 @@ class BlindContextEncoder(nnx.Module):
 
 
 # ===========================================================================
-# STAGE 3: Unrolled Iterative Turbo-Equalizer & Phase Smoother Block
+# STAGE 3: Unrolled Iterative Widely-Linear FIR & Phase Smoother Block
 # ===========================================================================
 
 
@@ -302,22 +375,35 @@ def compute_autocorrelation_lags(z: jax.Array, max_lag: int = 8) -> jax.Array:
     return jnp.stack(lags, axis=-1)  # (B, 2 * max_lag)
 
 
-class DynamicComplexFIREqualizer(nnx.Module):
-    """Burst-adaptive full-bandwidth FIR multipath equalizer.
+def compute_fourth_order_cumulant_lags(z: jax.Array, max_lag: int = 8) -> jax.Array:
+    """Extract sample fourth-order cumulant lags c4_m = m4_m - 2*r_m."""
+    z_norm = z / jnp.sqrt(jnp.mean(jnp.abs(z) ** 2, axis=-1, keepdims=True) + 1e-8)
+    lags = []
+    for m in range(1, max_lag):
+        r_m = jnp.mean(z_norm[:, m:] * jnp.conj(z_norm[:, :-m]), axis=-1)
+        m4_m = jnp.mean((jnp.abs(z_norm[:, m:]) ** 2) * z_norm[:, m:] * jnp.conj(z_norm[:, :-m]), axis=-1)
+        c4_m = m4_m - 2.0 * r_m
+        lags.extend([c4_m.real, c4_m.imag])
+    return jnp.stack(lags, axis=-1)  # (B, 14)
 
-    Synthesizes complex filter weights from both global context c_mod
-    and the empirical sequence autocorrelation matrix R_z[0..7].
+
+class DynamicComplexFIREqualizer(nnx.Module):
+    """Burst-adaptive full-bandwidth widely-linear complex FIR multipath equalizer.
+
+    Synthesizes complex filter weights from context c_mod, sequence autocorrelation,
+    fourth-order cumulant lags, and normalized CMA gradient.
     """
 
-    def __init__(self, d_context: int = 64, num_taps: int = 15, rngs: nnx.Rngs | None = None):
+    def __init__(self, d_context: int = 64, num_taps: int = 21, rngs: nnx.Rngs | None = None):
         super().__init__()
         if rngs is None:
             rngs = nnx.Rngs(0)
         self.num_taps = num_taps
         self.center_idx = num_taps // 2
+        self.dc_gate_logit = nnx.Param(jnp.array(0.0, dtype=jnp.float32))
 
-        # 16 dims of autocorrelation + d_context
-        in_dim = d_context + 16
+        # 16 dims autocorr + 14 dims c4 + 2 * num_taps cma_grad + d_context
+        in_dim = d_context + 16 + 14 + 2 * num_taps
         self.tap_predictor = nnx.Sequential(
             nnx.Linear(in_dim, 128, rngs=rngs),
             nnx.gelu,
@@ -325,7 +411,7 @@ class DynamicComplexFIREqualizer(nnx.Module):
             nnx.gelu,
             nnx.Linear(
                 64,
-                2 * num_taps,
+                4 * num_taps,
                 kernel_init=nnx.initializers.zeros,
                 bias_init=nnx.initializers.zeros,
                 rngs=rngs,
@@ -333,44 +419,36 @@ class DynamicComplexFIREqualizer(nnx.Module):
         )
 
     def __call__(self, z: jax.Array, c_mod: jax.Array) -> jax.Array:
-        """Apply predicted complex FIR filter via convolution.
-
-        Args:
-            z: Input complex sequence of shape (B, L).
-            c_mod: Context vector of shape (B, d_context).
-
-        Returns:
-            Equalized complex sequence of shape (B, L).
-        """
         b_size, seq_len = z.shape
+
+        # Post-CFO DC gate
+        z = z - jax.nn.sigmoid(self.dc_gate_logit[...]) * jnp.mean(z, axis=-1, keepdims=True)
+
         r_lags = compute_autocorrelation_lags(z, max_lag=8)  # (B, 16)
-        in_feats = jnp.concatenate([c_mod, r_lags], axis=-1)  # (B, d_context + 16)
+        c4_lags = compute_fourth_order_cumulant_lags(z, max_lag=8)  # (B, 14)
+        g = compute_cma_gradient(z, z, num_taps=self.num_taps, r2=1.0)
+        g_norm = g / jnp.sqrt(jnp.sum(jnp.abs(g) ** 2, axis=-1, keepdims=True) + 1e-6)
+        g_cma = jnp.concatenate([g_norm.real, g_norm.imag], axis=-1)  # (B, 2 * num_taps)
 
-        raw_taps = self.tap_predictor(in_feats)  # (B, 2 * num_taps)
-        w_real = raw_taps[:, : self.num_taps]
-        w_imag = raw_taps[:, self.num_taps :]
+        in_feats = jnp.concatenate([c_mod, r_lags, c4_lags, g_cma], axis=-1)
+        raw_taps = self.tap_predictor(in_feats)  # (B, 4 * num_taps)
 
-        # Residual tap update initialized to exact identity impulse: delta[n - center]
+        w_lin_r = raw_taps[:, : self.num_taps]
+        w_lin_i = raw_taps[:, self.num_taps : 2 * self.num_taps]
+        w_conj_r = raw_taps[:, 2 * self.num_taps : 3 * self.num_taps]
+        w_conj_i = raw_taps[:, 3 * self.num_taps :]
+
         identity_taps = jnp.zeros((b_size, self.num_taps)).at[:, self.center_idx].set(1.0)
-        w_complex = (identity_taps + w_real) + 1j * w_imag  # (B, num_taps)
+        w_lin = (identity_taps + w_lin_r) + 1j * w_lin_i
+        w_conj = w_conj_r + 1j * w_conj_i
 
-        # Complex 1D linear convolution: z_eq = z * w
-        n_fft = seq_len + self.num_taps - 1
-        Z = jnp.fft.fft(z, n=n_fft, axis=-1)
-        W = jnp.fft.fft(w_complex, n=n_fft, axis=-1)
-        conv_full = jnp.fft.ifft(Z * W, axis=-1)
-
-        # Center slice to preserve length L
-        z_eq = conv_full[:, self.center_idx : self.center_idx + seq_len]
-        return z_eq
+        return complex_linear_conv1d(z, w_lin) + complex_linear_conv1d(jnp.conj(z), w_conj)
 
 
 class NeuralPhaseSmoother(nnx.Module):
     """Bidirectional parallel associative linear phase smoother with global temporal memory.
 
-    Replaces sequential BiGRU (62 ms/stage) with parallel associative scan (1.45 ms/stage),
-    evaluating the full 1024-symbol burst in O(log L) parallel depth on GPU while
-    tracking non-stationary Wiener random-walk phase drift across all timescales.
+    Evaluates the full burst in O(log L) parallel depth with branch-cut-free 2D unit-circle phasor head.
     """
 
     def __init__(self, d_hidden: int = 48, rngs: nnx.Rngs | None = None):
@@ -379,8 +457,8 @@ class NeuralPhaseSmoother(nnx.Module):
             rngs = nnx.Rngs(0)
         self.d_hidden = d_hidden
 
-        # Feature projection: [Re(z), Im(z), |z|, angle(z*conj(z_prev)), sin(4*phi), cos(4*phi)] -> 6 dims
-        self.in_proj = nnx.Linear(6, d_hidden, rngs=rngs)
+        # 7-dim modulation-stripped input features
+        self.in_proj = nnx.Linear(7, d_hidden, rngs=rngs)
 
         # Multi-scale geometric timescale bank: timescales 2..2048 symbols
         self.decay_proj = nnx.Linear(
@@ -395,13 +473,13 @@ class NeuralPhaseSmoother(nnx.Module):
         decay_init = jnp.log(decay) - jnp.log1p(-decay)
         self.decay_logit = nnx.Param(decay_init)
 
-        # Phase update head zero-initialized so initial phase correction is 0.0
+        # Branch-cut-free 2D unit-circle complex phasor head (replacing tanh(.) * pi)
         self.phase_head = nnx.Sequential(
             nnx.Linear(2 * d_hidden, d_hidden, rngs=rngs),
             nnx.gelu,
             nnx.Linear(
                 d_hidden,
-                1,
+                2,
                 kernel_init=nnx.initializers.zeros,
                 bias_init=nnx.initializers.zeros,
                 rngs=rngs,
@@ -409,25 +487,13 @@ class NeuralPhaseSmoother(nnx.Module):
         )
 
     def __call__(self, z: jax.Array) -> jax.Array:
-        """Estimate symbol-level carrier phase and derotate in O(log L) parallel depth.
-
-        Args:
-            z: Input complex sequence of shape (B, L).
-
-        Returns:
-            Derotated complex sequence of shape (B, L).
-        """
-        # Differential phase transition
-        z_prev = jnp.concatenate([z[:, :1], z[:, :-1]], axis=1)
-        diff_prod = z * jnp.conj(z_prev)
-        diff_phase = jnp.angle(diff_prod)
-
-        # 4th-power harmonic modulation-stripping features
-        inst_phase = jnp.angle(z)
-        sin_4phi = jnp.sin(4.0 * inst_phase)
-        cos_4phi = jnp.cos(4.0 * inst_phase)
-
-        feats = jnp.stack([z.real, z.imag, jnp.abs(z), diff_phase, sin_4phi, cos_4phi], axis=-1)  # (B, L, 6)
+        """Estimate symbol-level carrier phase and derotate via branch-cut-free complex phasor."""
+        mag = jnp.abs(z)
+        z_unit = z / (mag + 1e-6)
+        z4 = z_unit**4
+        z4_prev = jnp.concatenate([z4[:, :1], z4[:, :-1]], axis=1)
+        d4 = z4 * jnp.conj(z4_prev)
+        feats = jnp.stack([z.real, z.imag, mag, z4.real, z4.imag, d4.real, d4.imag], axis=-1)  # (B, L, 7)
         x = jax.nn.gelu(self.in_proj(feats))  # (B, L, d_hidden)
 
         a = jax.nn.sigmoid(self.decay_logit[...] + 0.1 * self.decay_proj(x))
@@ -446,11 +512,12 @@ class NeuralPhaseSmoother(nnx.Module):
 
         h_bi = jnp.concatenate([out_fwd, out_bwd], axis=-1)  # (B, L, 2*d_hidden)
 
-        # Predict smooth phase trajectory
-        phi_smooth = jnp.tanh(self.phase_head(h_bi).squeeze(-1)) * jnp.pi  # (B, L)
-
-        # Derotate symbols: z_ph[n] = z[n] * exp(-j * phi_smooth[n])
-        return z * jnp.exp(-1j * phi_smooth)
+        du = self.phase_head(h_bi)  # (B, L, 2), exact 0 at init
+        u_r = 1.0 + du[..., 0]
+        u_i = du[..., 1]
+        u_norm = jnp.sqrt(u_r**2 + u_i**2 + 1e-6)
+        phasor = (u_r / u_norm) + 1j * (u_i / u_norm)
+        return z * jnp.conj(phasor)
 
 
 class VolterraComplexTCNResidual(nnx.Module):
@@ -524,13 +591,16 @@ class PIDBRBlock(nnx.Module):
         d_model: int = 128,
         d_context: int = 64,
         d_gru: int = 48,
-        fir_taps: int = 15,
+        num_taps: int = 21,
+        fir_taps: int | None = None,
         rngs: nnx.Rngs | None = None,
     ):
         super().__init__()
+        if fir_taps is not None:
+            num_taps = fir_taps
         if rngs is None:
             rngs = nnx.Rngs(0)
-        self.fir = DynamicComplexFIREqualizer(d_context=d_context, num_taps=fir_taps, rngs=rngs)
+        self.fir = DynamicComplexFIREqualizer(d_context=d_context, num_taps=num_taps, rngs=rngs)
         self.phase_smoother = NeuralPhaseSmoother(d_hidden=d_gru, rngs=rngs)
         self.volterra_tcn = VolterraComplexTCNResidual(
             d_model=d_model, d_context=d_context, rngs=rngs
@@ -552,36 +622,47 @@ class PIDBRBlock(nnx.Module):
 
 
 class PIDBReceiver(nnx.Module):
-    """Physics-Inverted Differentiable Blind Receiver (PI-DBR).
+    """Physics-Inverted Differentiable Blind Receiver (PI-DBR v4).
 
     Combines:
       - Stage 0: Closed-Form Blind IQ Circularity Whitening (0 params)
+      - Stage 0.5: Unrolled CMA Pre-Equalizer (mitigates multipath nulls before CFO)
       - Stage 1: Differentiable Welch Multi-Order Spectral CFO Synchronizer
       - Stage 2: Implicit Blind Context Encoder (Cumulant/Quantile FiLM)
-      - Stage 3: K Unrolled Iterative FIR Equalizer + Neural BiGRU Phase Smoother + Volterra TCN
+      - Stage 3: K Unrolled Iterative Widely-Linear FIR + Phasor Phase Smoother + Volterra TCN
     """
 
     def __init__(
         self,
-        num_stages: int = 4,
+        num_stages: int = 6,
         d_model: int = 128,
         d_context: int = 64,
         d_gru: int = 48,
-        fir_taps: int = 15,
+        num_taps: int = 21,
+        stages: int | None = None,
+        fir_taps: int | None = None,
         rngs: nnx.Rngs | None = None,
     ):
         super().__init__()
+        if stages is not None:
+            num_stages = stages
+        if fir_taps is not None:
+            num_taps = fir_taps
         if rngs is None:
             rngs = nnx.Rngs(0)
         self.num_stages = num_stages
 
+        # Stage 0.5: CMA Pre-Equalizer
+        self.cma_pre_eq = UnrolledCMAPreEqualizer(num_taps=15, num_steps=6, rngs=rngs)
+
         # Stage 1: CFO Synchronizer
         self.cfo_sync = WelchCFOSynchronizer(
-            window_size=128, hop_size=64, n_fft=1024, f_max=0.35, rngs=rngs
+            n_fft=2048, f_max=0.35, temperature=0.1, rngs=rngs
         )
 
         # Stage 2: Context Encoder
         self.context_encoder = BlindContextEncoder(d_context=d_context, rngs=rngs)
+        self.context_enc = self.context_encoder
 
         # Stage 3: Unrolled Blocks
         self.stages = nnx.List(
@@ -590,14 +671,15 @@ class PIDBReceiver(nnx.Module):
                     d_model=d_model,
                     d_context=d_context,
                     d_gru=d_gru,
-                    fir_taps=fir_taps,
+                    num_taps=num_taps,
                     rngs=rngs,
                 )
                 for _ in range(num_stages)
             ]
         )
+        self.blocks = self.stages
 
-    def __call__(self, y_raw: jax.Array) -> dict[str, jax.Array | list[jax.Array]]:
+    def __call__(self, y_raw: jax.Array) -> dict[str, Any]:
         """Process raw complex burst blindly.
 
         Args:
@@ -608,23 +690,28 @@ class PIDBReceiver(nnx.Module):
               - 'x_hat': Final denoised complex burst of shape (B, L)
               - 'f_cfo_hat': Estimated normalized CFO of shape (B, 1)
               - 'y_whitened': Stage 0 output of shape (B, L)
+              - 'y_cma': Stage 0.5 output of shape (B, L)
               - 'y_cfo': Stage 1 output of shape (B, L)
+              - 'cfo_logits': Raw spectral CNN logits of shape (B, n_crop)
               - 'c_mod': Stage 2 context vector of shape (B, d_context)
               - 'intermediate': List of complex outputs from each unrolled block k=1..K
         """
         # STAGE 0: Closed-Form Blind IQ Whitening (0 params)
         y_w = iq_circularity_whitening(y_raw)
 
+        # STAGE 0.5: CMA Pre-Equalization
+        y_cma, w_cma = self.cma_pre_eq(y_w)
+
         # STAGE 1: Differentiable Welch CFO Synchronizer
-        y_cfo, f_cfo_hat = self.cfo_sync(y_w)
+        y_cfo, f_cfo_hat, cfo_logits = self.cfo_sync(y_w, y_cma)
 
         # STAGE 2: Implicit Context Encoder
-        c_mod = self.context_encoder(y_cfo)
+        c_mod = self.context_enc(y_cfo)
 
         # STAGE 3: K-Stage Unrolled Iterative Equalization & Phase Smoothing
         z = y_cfo
         intermediates = []
-        for stage in self.stages:
+        for stage in self.blocks:
             z = stage(z, c_mod)
             intermediates.append(z)
 
@@ -632,7 +719,9 @@ class PIDBReceiver(nnx.Module):
             "x_hat": z,
             "f_cfo_hat": f_cfo_hat,
             "y_whitened": y_w,
+            "y_cma": y_cma,
             "y_cfo": y_cfo,
+            "cfo_logits": cfo_logits,
             "c_mod": c_mod,
             "intermediate": intermediates,
         }
