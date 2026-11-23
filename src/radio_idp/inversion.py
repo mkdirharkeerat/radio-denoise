@@ -117,17 +117,22 @@ def differentiable_denoise_pipeline(
     track_carrier: bool = True,
     m_order: int = 4,
 ) -> jax.Array:
-    """End-to-end differentiable physical impairment removal pipeline."""
-    # 1. DC offset correction
-    s = invert_dc_offset(symbols, dc_i=dc_i, dc_q=dc_q)
-    # 2. IQ imbalance correction
-    s = invert_iq_imbalance(s, amp_imb=amp_imb, phase_imb_rad=phase_imb_rad)
-    # 3. Coarse CFO de-rotation
-    s = invert_cfo(s, cfo_norm=cfo_norm)
-    # 4. MMSE Multipath equalization
+    """End-to-end differentiable physical impairment removal pipeline.
+
+    Inversion order strictly reverses the physical TX and channel chain:
+    TX Chain: DAC -> IQ -> DC -> Rapp -> Multipath -> CFO -> PN -> AWGN -> ADC
+    Inversion Order: CFO^-1 -> Multipath^-1 -> Rapp^-1 -> DC^-1 -> IQ^-1 -> Carrier Phase
+    """
+    # 1. Coarse CFO de-rotation
+    s = invert_cfo(symbols, cfo_norm=cfo_norm)
+    # 2. MMSE Multipath equalization
     s = invert_multipath_mmse(s, taps=taps, noise_var=noise_var)
-    # 5. Differentiable bounded Rapp surrogate inversion
+    # 3. Differentiable bounded Rapp surrogate inversion
     s = invert_hpa_rapp_surrogate(s, v_sat=v_sat, p=p)
+    # 4. DC offset correction
+    s = invert_dc_offset(s, dc_i=dc_i, dc_q=dc_q)
+    # 5. IQ imbalance correction
+    s = invert_iq_imbalance(s, amp_imb=amp_imb, phase_imb_rad=phase_imb_rad)
     # 6. Parallel differentiable carrier phase tracking
     if track_carrier:
         s = parallel_viterbi_phase_tracking(s, m_order=m_order)

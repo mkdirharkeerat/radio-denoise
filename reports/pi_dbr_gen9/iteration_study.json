@@ -1,0 +1,58 @@
+{
+  "v3_fast_parallel_0.64M": {
+    "name": "v3_fast_parallel_0.64M",
+    "stages": 4,
+    "d_model": 128,
+    "d_gru": 48,
+    "num_params": 920965,
+    "best_step": 19000,
+    "train_duration_s": 0.0,
+    "metrics": {
+      "evm_db": 3.905749559402466,
+      "evm_db_rot_aligned": -2.0827431678771973,
+      "evm_linear": 1.5677884817123413,
+      "sinr_db": -3.905749559402466,
+      "ber_rot_min": 0.2800048589706421,
+      "ser": 0.8954267501831055,
+      "ser_rot_min": 0.40791773796081543,
+      "normalized_correlation": 0.6226593255996704,
+      "phase_variance_rad2": 0.7529953718185425,
+      "cfo_rmse": 0.036372773349285126,
+      "high_snr_evm_db": 0.0,
+      "high_snr_ber": 0.0,
+      "mid_snr_evm_db": 0.0,
+      "mid_snr_ber": 0.0,
+      "low_snr_evm_db": 0.0,
+      "low_snr_ber": 0.0,
+      "latency_ms_per_burst": 0.0
+    }
+  },
+  "v3_deep_6stages_1.37M": {
+    "name": "v3_deep_6stages_1.37M",
+    "stages": 6,
+    "d_model": 128,
+    "d_gru": 48,
+    "num_params": 1374567,
+    "best_step": 19000,
+    "train_duration_s": 1750.1381044387817,
+    "metrics": {
+      "evm_db": 3.8960280418395996,
+      "evm_db_rot_aligned": -2.1030220985412598,
+      "evm_linear": 1.5660346746444702,
+      "sinr_db": -3.8960280418395996,
+      "ber_rot_min": 0.2780952453613281,
+      "ser": 0.8991103172302246,
+      "ser_rot_min": 0.40434861183166504,
+      "normalized_correlation": 0.6365670561790466,
+      "phase_variance_rad2": 0.7329520583152771,
+      "cfo_rmse": 0.03191329911351204,
+      "high_snr_evm_db": 0.0,
+      "high_snr_ber": 0.0,
+      "mid_snr_evm_db": 0.0,
+      "mid_snr_ber": 0.0,
+      "low_snr_evm_db": 0.0,
+      "low_snr_ber": 0.0,
+      "latency_ms_per_burst": 0.0
+    }
+  }
+}

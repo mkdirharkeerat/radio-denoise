@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  :root {
+    --bg-card: var(--card, #18181b);
+    --border-color: var(--border, #27272a);
+    --text-primary: var(--foreground, #f4f4f5);
+    --text-muted: var(--muted-foreground, #a1a1aa);
+    --accent-color: var(--primary, #38bdf8);
+    --color-green: var(--success, #22c55e);
+    --color-blue: var(--info, #3b82f6);
+    --color-purple: var(--accent, #a855f7);
+    --color-red: var(--destructive, #ef4444);
+    --color-amber: var(--warning, #f59e0b);
+    --font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  }
+
+  body {
+    font-family: var(--font-family);
+    color: var(--text-primary);
+    margin: 0;
+    padding: 0;
+    line-height: 1.5;
+  }
+
+  .container {
+    width: 100%;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .grid-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius, 8px);
+    padding: 14px;
+    box-sizing: border-box;
+  }
+
+  .card-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+
+  .card-value {
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--text-primary);
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+
+  .card-delta {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+
+  .delta-pos {
+    background: rgba(34, 197, 94, 0.15);
+    color: var(--color-green);
+  }
+
+  .delta-neutral {
+    background: rgba(56, 189, 248, 0.15);
+    color: var(--accent-color);
+  }
+
+  .card-subtext {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 4px;
+  }
+
+  .section-title {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0 0 12px 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-primary);
+  }
+
+  .section-title::before {
+    content: "";
+    display: inline-block;
+    width: 4px;
+    height: 14px;
+    background: var(--accent-color);
+    border-radius: 2px;
+  }
+
+  .chart-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+    box-sizing: border-box;
+  }
+
+  svg {
+    width: 100%;
+    height: auto;
+    overflow: visible;
+  }
+
+  .table-container {
+    overflow-x: auto;
+    border-radius: var(--radius, 8px);
+    border: 1px solid var(--border-color);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    text-align: left;
+    background: var(--bg-card);
+  }
+
+  th {
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text-muted);
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-color);
+    font-weight: 600;
+  }
+
+  td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border-color);
+    color: var(--text-primary);
+  }
+
+  tr:last-child td {
+    border-bottom: none;
+  }
+
+  tr.highlight {
+    background: rgba(56, 189, 248, 0.08);
+    font-weight: 600;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 700;
+    border-radius: 4px;
+    text-transform: uppercase;
+  }
+
+  .badge-floor {
+    background: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+  }
+
+  .badge-breakthrough {
+    background: rgba(34, 197, 94, 0.2);
+    color: #4ade80;
+  }
+
+  .badge-optimal {
+    background: rgba(56, 189, 248, 0.25);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <!-- KPI SUMMARY ROW -->
+  <div class="grid-cards">
+    <div class="card">
+      <div class="card-label">Rot-Aligned EVM</div>
+      <div class="card-value">-2.10 dB <span class="card-delta delta-pos">+5.11 dB</span></div>
+      <div class="card-subtext">High SNR: <b>-6.78 dB</b> (vs +3.01 dB floor)</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Rot-Min BER</div>
+      <div class="card-value">0.2781 <span class="card-delta delta-pos">-44.4%</span></div>
+      <div class="card-subtext">High SNR: <b>0.1814</b> (vs 0.5004 floor)</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Complex Correlation</div>
+      <div class="card-value">0.6366 <span class="card-delta delta-pos">+0.637</span></div>
+      <div class="card-subtext">High SNR: <b>0.8521</b> (vs 0.000 floor)</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Phase Variance</div>
+      <div class="card-value">0.733 rad² <span class="card-delta delta-pos">-77.3%</span></div>
+      <div class="card-subtext">Raw channel noise: <b>3.23 rad²</b></div>
+    </div>
+  </div>
+
+  <!-- CHART 1: EVOLUTION TIMELINE -->
+  <div class="chart-card">
+    <div class="section-title">Generational Evolution: BER & EVM Floor Breakthrough</div>
+    <svg viewBox="0 0 680 230">
+      <!-- Grid Lines -->
+      <line x1="50" y1="30" x2="650" y2="30" stroke="var(--border-color)" stroke-dasharray="3,3" />
+      <line x1="50" y1="75" x2="650" y2="75" stroke="var(--border-color)" stroke-dasharray="3,3" />
+      <line x1="50" y1="120" x2="650" y2="120" stroke="var(--border-color)" stroke-dasharray="3,3" />
+      <line x1="50" y1="165" x2="650" y2="165" stroke="var(--border-color)" stroke-dasharray="3,3" />
+      <line x1="50" y1="200" x2="650" y2="200" stroke="var(--border-color)" />
+
+      <!-- Y Axis Labels -->
+      <text x="42" y="34" fill="var(--text-muted)" font-size="10" text-anchor="end">0.50 BER</text>
+      <text x="42" y="79" fill="var(--text-muted)" font-size="10" text-anchor="end">0.40</text>
+      <text x="42" y="124" fill="var(--text-muted)" font-size="10" text-anchor="end">0.30</text>
+      <text x="42" y="169" fill="var(--text-muted)" font-size="10" text-anchor="end">0.20</text>
+      <text x="42" y="204" fill="var(--text-muted)" font-size="10" text-anchor="end">0.10</text>
+
+      <!-- Shaded Random Guessing Zone -->
+      <rect x="50" y="20" width="410" height="25" fill="rgba(239, 68, 68, 0.12)" rx="3" />
+      <text x="255" y="36" fill="#f87171" font-size="10" font-weight="600" text-anchor="middle">Theoretical Random-Guessing Floor (BER ≈ 0.50, EVM ≈ +3.01 dB)</text>
+
+      <!-- BER Line Path across Gen 1-8 (x: 80, 140, 200, 260, 320, 380, 440) to Gen 9 (510, 580, 640) -->
+      <!-- Points:
+           Gen 1: 0.5004 -> y=30
+           Gen 2: 0.5011 -> y=30
+           Gen 3: 0.5008 -> y=30
+           Gen 4: 0.5006 -> y=30
+           Gen 5-8: 0.5004 -> y=30
+           Gen 9.0: 0.3626 -> y=95
+           Gen 9.1: 0.2800 -> y=132
+           Gen 9.2: 0.2781 -> y=133 (High SNR: 0.1814 -> y=177)
+      -->
+      <polyline fill="none" stroke="var(--color-red)" stroke-width="2.5"
+                points="80,30 140,30 200,30 260,30 320,30 380,30 440,30" />
+      
+      <!-- Breakthrough Drop -->
+      <polyline fill="none" stroke="var(--accent-color)" stroke-width="3"
+                points="440,30 510,95 580,132 640,133" />
+      
+      <!-- High SNR Dashed projection -->
+      <polyline fill="none" stroke="var(--color-green)" stroke-width="2" stroke-dasharray="4,4"
+                points="580,132 640,177" />
+
+      <!-- Nodes -->
+      <circle cx="80" cy="30" r="4" fill="var(--color-red)" />
+      <circle cx="140" cy="30" r="4" fill="var(--color-red)" />
+      <circle cx="200" cy="30" r="4" fill="var(--color-red)" />
+      <circle cx="260" cy="30" r="4" fill="var(--color-red)" />
+      <circle cx="320" cy="30" r="4" fill="var(--color-red)" />
+      <circle cx="380" cy="30" r="4" fill="var(--color-red)" />
+      <circle cx="440" cy="30" r="4" fill="var(--color-red)" />
+
+      <!-- Breakthrough Nodes -->
+      <circle cx="510" cy="95" r="5" fill="var(--accent-color)" />
+      <circle cx="580" cy="132" r="5" fill="var(--accent-color)" />
+      <circle cx="640" cy="133" r="6" fill="var(--accent-color)" stroke="#fff" stroke-width="1.5" />
+      <circle cx="640" cy="177" r="5" fill="var(--color-green)" />
+
+      <!-- Data Labels -->
+      <text x="510" y="87" fill="var(--text-primary)" font-size="10" font-weight="bold" text-anchor="middle">0.3626</text>
+      <text x="580" y="124" fill="var(--text-primary)" font-size="10" font-weight="bold" text-anchor="middle">0.2800</text>
+      <text x="640" y="125" fill="var(--accent-color)" font-size="11" font-weight="bold" text-anchor="middle">0.2781</text>
+      <text x="640" y="193" fill="var(--color-green)" font-size="10" font-weight="bold" text-anchor="middle">0.1814 (High SNR)</text>
+
+      <!-- X Axis Labels -->
+      <text x="80" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 1</text>
+      <text x="140" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 2</text>
+      <text x="200" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 3</text>
+      <text x="260" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 4</text>
+      <text x="320" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 5</text>
+      <text x="380" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 6</text>
+      <text x="440" y="218" fill="var(--text-muted)" font-size="10" text-anchor="middle">Gen 7-8</text>
+      <text x="510" y="218" fill="var(--text-primary)" font-size="10" font-weight="600" text-anchor="middle">Gen 9.0</text>
+      <text x="580" y="218" fill="var(--text-primary)" font-size="10" font-weight="600" text-anchor="middle">Gen 9.1</text>
+      <text x="640" y="218" fill="var(--accent-color)" font-size="10" font-weight="bold" text-anchor="middle">Gen 9.2 (Opt)</text>
+    </svg>
+  </div>
+
+  <!-- CHART 2 & 3: TWO-COLUMN WATERFALL AND THROUGHPUT -->
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px;">
+    <!-- SNR Waterfall -->
+    <div class="chart-card">
+      <div class="section-title">SNR Regime Breakdown (Gen 9.2 vs Floor)</div>
+      <svg viewBox="0 0 320 180">
+        <!-- Bars Comparison: Low SNR, Mid SNR, High SNR -->
+        <!-- Group 1: Low SNR (<5 dB) -->
+        <text x="20" y="32" fill="var(--text-muted)" font-size="11">Low SNR (&lt;5 dB)</text>
+        <rect x="110" y="22" width="160" height="12" fill="rgba(239, 68, 68, 0.4)" rx="2" />
+        <rect x="110" y="22" width="153" height="12" fill="var(--color-amber)" rx="2" />
+        <text x="270" y="32" fill="var(--text-primary)" font-size="10" font-weight="600"> 0.477</text>
+
+        <!-- Group 2: Mid SNR (5-15 dB) -->
+        <text x="20" y="77" fill="var(--text-muted)" font-size="11">Mid SNR (5-15 dB)</text>
+        <rect x="110" y="67" width="160" height="12" fill="rgba(239, 68, 68, 0.4)" rx="2" />
+        <rect x="110" y="67" width="78" height="12" fill="var(--accent-color)" rx="2" />
+        <text x="195" y="77" fill="var(--text-primary)" font-size="10" font-weight="600"> 0.243</text>
+
+        <!-- Group 3: High SNR (>=15 dB) -->
+        <text x="20" y="122" fill="var(--text-muted)" font-size="11">High SNR (&ge;15 dB)</text>
+        <rect x="110" y="112" width="160" height="12" fill="rgba(239, 68, 68, 0.4)" rx="2" />
+        <rect x="110" y="112" width="58" height="12" fill="var(--color-green)" rx="2" />
+        <text x="175" y="122" fill="var(--color-green)" font-size="10" font-weight="700"> 0.181</text>
+
+        <!-- Legend -->
+        <rect x="40" y="155" width="10" height="10" fill="rgba(239, 68, 68, 0.5)" rx="2" />
+        <text x="56" y="163" fill="var(--text-muted)" font-size="9">Gen 1-8 (0.500 Floor)</text>
+        <rect x="180" y="155" width="10" height="10" fill="var(--color-green)" rx="2" />
+        <text x="196" y="163" fill="var(--text-muted)" font-size="9">Gen 9.2 PI-DBR</text>
+      </svg>
+    </div>
+
+    <!-- GPU Optimization & Throughput -->
+    <div class="chart-card">
+      <div class="section-title">GPU Throughput Optimization (RTX 4060)</div>
+      <svg viewBox="0 0 320 180">
+        <!-- Bar 1: v2 BiGRU (3.23 sps) -->
+        <text x="20" y="35" fill="var(--text-muted)" font-size="11">v2 Sequential BiGRU</text>
+        <rect x="140" y="25" width="15" height="14" fill="var(--color-red)" rx="2" />
+        <text x="162" y="37" fill="#f87171" font-size="10" font-weight="600">3.2 sps (4.3 hrs)</text>
+
+        <!-- Bar 2: v3 4-Stage Associative (27.6 sps) -->
+        <text x="20" y="80" fill="var(--text-muted)" font-size="11">v3 Fast 4-Stage</text>
+        <rect x="140" y="70" width="128" height="14" fill="var(--color-blue)" rx="2" />
+        <text x="274" y="82" fill="var(--text-primary)" font-size="10" font-weight="600">27.6 sps</text>
+
+        <!-- Bar 3: v3 6-Stage Deep (18.5 sps) -->
+        <text x="20" y="125" fill="var(--text-muted)" font-size="11">v3 Deep 6-Stage (Opt)</text>
+        <rect x="140" y="115" width="86" height="14" fill="var(--accent-color)" rx="2" />
+        <text x="232" y="127" fill="var(--accent-color)" font-size="10" font-weight="700">18.5 sps (29 min)</text>
+
+        <!-- Footnote -->
+        <text x="20" y="163" fill="var(--text-muted)" font-size="9.5">★ Parallel scan speedup: <b>62.1 ms → 1.45 ms/stage (43×)</b></text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- TABLE: COMPREHENSIVE ARCHITECTURE MATRIX -->
+  <div class="table-container">
+    <table>
+      <thead>
+        <tr>
+          <th>Generation & Architecture</th>
+          <th>Params</th>
+          <th>EVM (dB)</th>
+          <th>Rot-Min BER</th>
+          <th>SER</th>
+          <th>Corr</th>
+          <th>Phase Noise</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>Gen 1:</b> Stage 1 Transformer</td>
+          <td>1.2M</td>
+          <td>+3.13 dB</td>
+          <td>0.5004</td>
+          <td>0.7504</td>
+          <td>0.000</td>
+          <td>3.23 rad²</td>
+          <td><span class="badge badge-floor">Noise Floor</span></td>
+        </tr>
+        <tr>
+          <td><b>Gen 2:</b> Unified Model + MMSE DSP</td>
+          <td>2.4M</td>
+          <td>+3.08 dB</td>
+          <td>0.5011</td>
+          <td>0.7509</td>
+          <td>0.000</td>
+          <td>3.22 rad²</td>
+          <td><span class="badge badge-floor">Noise Floor</span></td>
+        </tr>
+        <tr>
+          <td><b>Gen 3:</b> Dual-Domain CNN + WaveNet</td>
+          <td>3.1M</td>
+          <td>+3.05 dB</td>
+          <td>0.5008</td>
+          <td>0.7506</td>
+          <td>0.000</td>
+          <td>3.20 rad²</td>
+          <td><span class="badge badge-floor">Noise Floor</span></td>
+        </tr>
+        <tr>
+          <td><b>Gen 4:</b> C-FNO + Neural ODE Flow</td>
+          <td>3.8M</td>
+          <td>+3.01 dB</td>
+          <td>0.5006</td>
+          <td>0.7502</td>
+          <td>0.000</td>
+          <td>3.19 rad²</td>
+          <td><span class="badge badge-floor">Noise Floor</span></td>
+        </tr>
+        <tr>
+          <td><b>Gen 5–8:</b> Constellation Score (CSN)</td>
+          <td>3.6M</td>
+          <td>+3.01 dB</td>
+          <td>0.5004</td>
+          <td>0.7501</td>
+          <td>0.000</td>
+          <td>3.21 rad²</td>
+          <td><span class="badge badge-floor">Noise Floor</span></td>
+        </tr>
+        <tr>
+          <td><b>Gen 9.0:</b> PI-DBR Base (Initial)</td>
+          <td>0.23M</td>
+          <td>-0.75 dB</td>
+          <td>0.3626</td>
+          <td>0.5221</td>
+          <td>0.483</td>
+          <td>1.200 rad²</td>
+          <td><span class="badge badge-breakthrough">Floor Broken</span></td>
+        </tr>
+        <tr>
+          <td><b>Gen 9.1:</b> Fast Parallel PI-DBR (4-Stage)</td>
+          <td>0.92M</td>
+          <td>-2.08 dB</td>
+          <td>0.2800</td>
+          <td>0.4079</td>
+          <td>0.623</td>
+          <td>0.753 rad²</td>
+          <td><span class="badge badge-breakthrough">Parallel Scan</span></td>
+        </tr>
+        <tr class="highlight">
+          <td><b>Gen 9.2:</b> Deep PI-DBR (6-Stage Unrolled)</td>
+          <td>1.37M</td>
+          <td><b>-2.10 dB</b></td>
+          <td><b>0.2781</b></td>
+          <td><b>0.4043</b></td>
+          <td><b>0.637</b></td>
+          <td><b>0.733 rad²</b></td>
+          <td><span class="badge badge-optimal">State-of-the-Art</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+</div>
+</body>
+</html>

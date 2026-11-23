@@ -67,8 +67,10 @@ from radio_idp.models import (
     ConstellationVoronoiDenoiserV3,
     DualDomainRadioIDP,
     FourthPowerPhaseExtractor,
+    PIDBReceiver,
     TransformerStage1Estimator,
     UnifiedRadioIDP,
+    iq_circularity_whitening,
 )
 from radio_idp.modulation import (
     demap_symbols,
@@ -83,6 +85,7 @@ from radio_idp.preprocessing import extract_features
 from radio_idp.train_cfno import CFNOTrainConfig, train_cfno
 from radio_idp.train_csn import CSNTrainConfig, train_csn
 from radio_idp.train_dual_domain import DualDomainTrainConfig, train_dual_domain
+from radio_idp.train_pidbr import PIDBRTrainConfig, evaluate_pidbr, train_pidbr
 from radio_idp.train_stage1 import Stage1TrainConfig, train_stage1
 from radio_idp.train_stage2 import Stage2TrainConfig, train_stage2
 from radio_idp.train_unified import UnifiedTrainConfig, train_unified
@@ -94,6 +97,11 @@ __all__ = [
     "CSNTrainConfig",
     "DualDomainRadioIDP",
     "DualDomainTrainConfig",
+    "PIDBRTrainConfig",
+    "PIDBReceiver",
+    "evaluate_pidbr",
+    "iq_circularity_whitening",
+    "train_pidbr",
     "LOWER_BOUNDS",
     "PARAM_NAMES",
     "UPPER_BOUNDS",

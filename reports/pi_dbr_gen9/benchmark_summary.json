@@ -1,0 +1,38 @@
+{
+  "model_name": "PI-DBR",
+  "generation": 9,
+  "modulation": "QPSK",
+  "num_validation_bursts": 4096,
+  "checkpoint_step": 1000,
+  "metrics": {
+    "evm_db": -0.7514,
+    "evm_linear": 0.9171,
+    "evm_percent": 91.71,
+    "sinr_db": 0.7514,
+    "ber": 0.3626,
+    "ser": 0.5221,
+    "ber_rot_min": 0.3626,
+    "ser_rot_min": 0.5221,
+    "normalized_correlation": 0.4834,
+    "cfo_rmse": 0.0302,
+    "phase_variance_rad2": 1.2000,
+    "phase_drift_slope_rad": 95.84,
+    "high_snr_evm_db": -2.3637,
+    "high_snr_ber": 0.2935,
+    "high_snr_sinr_db": 2.3637,
+    "mid_snr_evm_db": -1.4063,
+    "mid_snr_ber": 0.3509,
+    "low_snr_evm_db": 0.6902,
+    "low_snr_ber": 0.4916,
+    "param_count": 227269,
+    "model_size_mb": 0.867,
+    "latency_ms_per_burst": 12.31
+  },
+  "comparison_vs_gen1_to_8": {
+    "evm_db_improvement": "+3.88 dB over random floor (3.13 dB -> -0.75 dB)",
+    "ber_improvement": "0.5004 -> 0.3626 (High SNR: 0.2935)",
+    "ser_improvement": "0.7504 -> 0.5221",
+    "phase_variance_reduction": "3.23 rad^2 -> 1.20 rad^2 (-63.5% reduction)",
+    "normalized_correlation": "0.03 -> 0.4834"
+  }
+}

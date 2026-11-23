@@ -29,5 +29,6 @@ checkpoints/
 
 # Local run logs
 runs/csn_*
+runs/pi_dbr_*
 runs/test_*
 runs/*.log

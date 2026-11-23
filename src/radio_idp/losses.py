@@ -286,3 +286,162 @@ def compute_ring_radius_loss(denoised_iq: jax.Array, target_radius: float = 1.0)
     return jnp.mean((r - target_radius) ** 2)
 
 
+# ===========================================================================
+# PI-DBR Symmetry-Invariant Supervised Losses
+# ===========================================================================
+
+
+def compute_c4_alignment_loss(
+    x_hat: jax.Array,
+    x_true: jax.Array,
+    max_delay: int = 2,
+) -> jax.Array:
+    """Discrete C4 rotation & integer delay symmetry-invariant loss.
+
+    Searches over delay d in [-max_delay, max_delay] and C4 rotation k in {0, 1, 2, 3}
+    (rotations = {1, j, -1, -j}) to find the minimum MSE alignment against ground-truth tx.
+    Completely eliminates symmetry collapse while preserving phase-tracking gradients.
+
+    Args:
+        x_hat: Estimated complex symbols of shape (B, L).
+        x_true: Ground truth complex symbols of shape (B, L).
+        max_delay: Maximum integer symbol delay search radius (default 2).
+
+    Returns:
+        Scalar loss averaged across batch.
+    """
+    b_size, seq_len = x_hat.shape
+    d_range = jnp.arange(-max_delay, max_delay + 1)  # 2*max_delay + 1 candidates
+    rotations = jnp.array([1.0 + 0.0j, 0.0 + 1.0j, -1.0 + 0.0j, 0.0 - 1.0j], dtype=jnp.complex64)
+
+    # Valid evaluation window to compare without edge effects
+    l_valid = seq_len - 2 * max_delay
+    target_window = x_true[:, max_delay : max_delay + l_valid]  # (B, L')
+
+    def eval_delay_candidate(d):
+        start = max_delay + d
+        pred_window = jax.lax.dynamic_slice_in_dim(x_hat, start, l_valid, axis=1)  # (B, L')
+        # Compute MSE across all 4 C4 rotations: (B, 4, L')
+        pred_rot = pred_window[:, None, :] * rotations[None, :, None]
+        diff_sq = jnp.abs(pred_rot - target_window[:, None, :]) ** 2  # (B, 4, L')
+        return jnp.mean(diff_sq, axis=-1)  # (B, 4)
+
+    # Stack over delays: (2*max_delay + 1, B, 4) -> (B, 2*max_delay + 1, 4)
+    delay_losses = jax.vmap(eval_delay_candidate)(d_range)
+    delay_losses = jnp.transpose(delay_losses, (1, 0, 2))  # (B, num_delays, 4)
+
+    # Flatten delay and rotation candidates: (B, num_delays * 4)
+    flat_losses = delay_losses.reshape((b_size, -1))
+    best_loss = jnp.min(flat_losses, axis=-1)  # (B,)
+    return jnp.mean(best_loss)
+
+
+def compute_continuous_alignment_loss(
+    x_hat: jax.Array,
+    x_true: jax.Array,
+    max_delay: int = 2,
+) -> jax.Array:
+    """Continuous phase and integer delay invariant loss (Tier 1 bootstrap).
+
+    Analytically removes optimal continuous carrier phase rotation phi_d* for each delay d.
+    Ideal for Tier 1 bootstrap to escape initial symmetry traps before phase tracking is active.
+
+    Args:
+        x_hat: Estimated complex symbols of shape (B, L).
+        x_true: Ground truth complex symbols of shape (B, L).
+        max_delay: Maximum integer symbol delay search radius.
+
+    Returns:
+        Scalar continuous alignment loss.
+    """
+    b_size, seq_len = x_hat.shape
+    d_range = jnp.arange(-max_delay, max_delay + 1)
+    l_valid = seq_len - 2 * max_delay
+    target_window = x_true[:, max_delay : max_delay + l_valid]
+
+    def eval_delay_continuous(d):
+        start = max_delay + d
+        pred_window = jax.lax.dynamic_slice_in_dim(x_hat, start, l_valid, axis=1)
+        # Optimal continuous phase alignment
+        cross_corr = jnp.sum(target_window * jnp.conj(pred_window), axis=-1)  # (B,)
+        phi_star = jnp.angle(cross_corr)  # (B,)
+        aligned_pred = pred_window * jnp.exp(1j * phi_star[:, None])
+        return jnp.mean(jnp.abs(aligned_pred - target_window) ** 2, axis=-1)  # (B,)
+
+    delay_losses = jax.vmap(eval_delay_continuous)(d_range)  # (num_delays, B)
+    best_loss = jnp.min(delay_losses, axis=0)  # (B,)
+    return jnp.mean(best_loss)
+
+
+def compute_phase_coherence_loss(
+    x_hat: jax.Array,
+    x_true: jax.Array,
+) -> jax.Array:
+    """Direct phase tracking supervision loss: penalize symbol-by-symbol phase errors.
+
+    Evaluates: mean_{b, l} [ 1 - cos(angle(x_hat) - angle(x_true)) ].
+    Sensitive to Wiener phase noise and residual CFO errors.
+    """
+    phase_err = jnp.angle(x_hat) - jnp.angle(x_true)
+    return jnp.mean(1.0 - jnp.cos(phase_err))
+
+
+def compute_differential_phase_loss(
+    x_hat: jax.Array,
+    x_true: jax.Array,
+) -> jax.Array:
+    """Differential phase consistency loss: compares successive transition phase increments.
+
+    d_hat[n] = x_hat[n] * conj(x_hat[n-1])
+    Invariant to any static global phase offset phi_0, but provides dense gradients
+    for tracking dynamic Wiener phase random walks and frequency drift.
+    """
+    d_hat = x_hat[:, 1:] * jnp.conj(x_hat[:, :-1])
+    d_true = x_true[:, 1:] * jnp.conj(x_true[:, :-1])
+    diff_phase_err = jnp.angle(d_hat) - jnp.angle(d_true)
+    return jnp.mean(1.0 - jnp.cos(diff_phase_err))
+
+
+def compute_si_snr_loss(
+    x_hat: jax.Array,
+    x_true: jax.Array,
+    eps: float = 1e-7,
+) -> jax.Array:
+    """Complex Scale-Invariant Signal-to-Noise Ratio (SI-SNR) loss.
+
+    Penalizes waveform distortion independent of global amplitude scaling.
+    Prevents the amplitude-shrinkage cheat (E[|x|^2] -> 0) observed in Gen 2-3.
+    """
+    # Real inner product in 2D vector space
+    dot_target = jnp.sum(x_hat.real * x_true.real + x_hat.imag * x_true.imag, axis=-1, keepdims=True)
+    power_true = jnp.sum(jnp.abs(x_true) ** 2, axis=-1, keepdims=True) + eps
+    alpha = dot_target / power_true  # (B, 1)
+
+    s_target = alpha * x_true
+    e_noise = x_hat - s_target
+
+    p_target = jnp.sum(jnp.abs(s_target) ** 2, axis=-1) + eps
+    p_noise = jnp.sum(jnp.abs(e_noise) ** 2, axis=-1) + eps
+
+    si_snr = 10.0 * jnp.log10(p_target / p_noise)
+    # Negative SI-SNR as minimization objective
+    return -jnp.mean(si_snr)
+
+
+def compute_huber_cfo_loss(
+    f_cfo_hat: jax.Array,
+    f_cfo_true: jax.Array,
+    delta: float = 0.002,
+) -> jax.Array:
+    """Huber loss for Stage 1 CFO synchronizer estimation.
+
+    Robust to outlier initialization while providing quadratic convergence near zero.
+    """
+    err = jnp.abs(f_cfo_hat.squeeze() - f_cfo_true.squeeze())
+    is_small = err <= delta
+    small_loss = 0.5 * (err**2)
+    large_loss = delta * (err - 0.5 * delta)
+    return jnp.mean(jnp.where(is_small, small_loss, large_loss))
+
+
+
