@@ -32,3 +32,6 @@ runs/csn_*
 runs/pi_dbr_*
 runs/test_*
 runs/*.log
+
+# Local MLX environment
+.venv-mlx/
